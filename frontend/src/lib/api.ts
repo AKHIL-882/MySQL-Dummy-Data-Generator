@@ -1,4 +1,4 @@
-import type { Estimate, Job, Meta, PublicConnection, Schema, TestResult, DbInfo, TableInfo } from './types';
+import type { Engine, Estimate, Job, Meta, PublicConnection, Schema, TestResult, DbInfo, TableInfo } from './types';
 
 export class ApiError extends Error {
   constructor(message: string, public status: number, public details?: unknown) { super(message); }
@@ -24,10 +24,11 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 const post = <T>(p: string, body?: unknown) => req<T>(p, { method: 'POST', body: JSON.stringify(body ?? {}) });
 
 export interface ConnectionInput {
+  engine: Engine;
   name: string; host: string; port: number; username: string; password?: string;
   ssl: { mode: 'disabled' | 'required' | 'verify-ca'; ca?: string }; connectTimeoutMs: number;
 }
-export interface DbOptions { charset: string; collation: string }
+export interface DbOptions { charset: string; collation: string; engine?: Engine }
 const enc = encodeURIComponent;
 
 export const api = {

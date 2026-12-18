@@ -41,8 +41,15 @@ export interface Table {
 }
 export interface Schema { tables: Table[] }
 
+export type Engine = 'mysql' | 'mssql';
+export const ENGINE_LABEL: Record<Engine, string> = { mysql: 'MySQL', mssql: 'SQL Server' };
+export const ENGINE_DEFAULTS: Record<Engine, { port: number; username: string; charset: string; collation: string; host: string }> = {
+  mysql: { port: 3306, username: 'root', charset: 'utf8mb4', collation: 'utf8mb4_unicode_ci', host: 'localhost' },
+  mssql: { port: 1433, username: 'sa', charset: '', collation: 'SQL_Latin1_General_CP1_CI_AS', host: 'localhost' },
+};
+
 export interface PublicConnection {
-  id: string; name: string; host: string; port: number; username: string; hasPassword: boolean;
+  id: string; engine: Engine; name: string; host: string; port: number; username: string; hasPassword: boolean;
   ssl: { mode: string; hasCa: boolean }; connectTimeoutMs: number; createdAt: string; updatedAt: string;
   lastStatus?: { ok: boolean; version?: string; checkedAt: string; error?: string };
 }

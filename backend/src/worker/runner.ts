@@ -1,15 +1,16 @@
 import fs from 'fs';
 import path from 'path';
-import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
+import { insertRows, identityOff, type InsertTarget } from '../engines/insert';
+import type { DbPool, DbSession } from '../engines/types';
 import { config } from '../config';
-import { friendlyMysqlError, isTransient } from '../errors';
+import { friendlyDbError, isTransient } from '../errors';
 import { logger } from '../logger';
-import { databaseSql, normalizeSchema, orderTables, q, schemaStatements, isInt } from '../schema/ddl';
+import { databaseSql, normalizeSchema, orderTables, q as qq, schemaStatements, isInt } from '../schema/ddl';
 import { estimateTable } from '../schema/estimator';
 import type { IO } from '../schema/generators';
 import type { ConnectionService } from '../services/connections';
 import { createPool } from '../services/connections';
-import { databaseSize } from '../services/databases';
+import { databaseSize, mssqlDropTables } from '../services/databases';
 import type { JobService } from '../services/jobs';
 import type { JobRecord, Table } from '../types';
 import { seedFor } from '../utils/prng';
@@ -98,8 +99,13 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
   };
 
   const conn = connections.params(job.connectionId);
-  const admin = createPool(conn, undefined, 2);
-  let pool: Pool | null = null;
+  const engine = conn.engine;
+  const isMs = engine === 'mssql';
+  const q = (id: string) => qq(id, engine);
+  /** Table reference as used in DML (SQL Server tables live in the dbo schema). */
+  const tref = (name: string) => (isMs ? `[dbo].${q(name)}` : q(name));
+  const admin = await createPool(conn, undefined, 2);
+  let pool: DbPool | null = null;
   let sizeTimer: NodeJS.Timeout | null = null;
   let sizeBusy = false;
   let maxPacket = 4194304;
@@ -116,30 +122,34 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
     const skipFks = !!messy && messy.orphanRate > 0;
     if (skipFks && !job.warnings.length) job.warnings.push('Unstructured data with orphan records: tables were created WITHOUT foreign key constraints.');
 
-    if (job.applySchema) await admin.query(databaseSql(job.database, job.charset, job.collation));
-    pool = createPool(conn, job.database, job.insertConcurrency + 2);
-    // Referential integrity is guaranteed by construction (keys are computed, not looked up), so the
-    // per-row FK / unique checks are skipped during bulk loading.
-    pool.on('connection', (c: { query(sql: string): void }) => c.query('SET SESSION foreign_key_checks = 0, unique_checks = 0'));
+    if (job.applySchema) await admin.query(databaseSql(job.database, job.charset, job.collation, engine));
+    // Referential integrity is guaranteed by construction (keys are computed, not looked up). MySQL skips the
+    // per-row FK / unique checks during bulk loading (bulk: true); SQL Server keeps constraints on, which is
+    // safe because parents are always loaded before children.
+    pool = await createPool(conn, job.database, job.insertConcurrency + 2, { bulk: true });
 
     if (job.applySchema && job.status === 'running' && job.tables.every((t) => t.inserted === 0)) {
-      const c = await pool.getConnection();
+      const c = await pool.session();
       try {
-        await c.query('SET FOREIGN_KEY_CHECKS = 0');
-        if (job.dropExisting) for (const t of schema.tables) await c.query(`DROP TABLE IF EXISTS ${q(t.name)}`);
-        for (const stmt of schemaStatements(schema, job.charset, job.collation, { ifNotExists: true, noForeignKeys: skipFks })) await c.query(stmt);
+        if (!isMs) await c.query('SET FOREIGN_KEY_CHECKS = 0');
+        if (job.dropExisting) {
+          if (isMs) await mssqlDropTables(c, job.database, schema.tables.map((t) => t.name));
+          else for (const t of schema.tables) await c.query(`DROP TABLE IF EXISTS ${q(t.name)}`);
+        }
+        for (const stmt of schemaStatements(schema, job.charset, job.collation, { ifNotExists: true, noForeignKeys: skipFks, engine })) await c.query(stmt);
       } finally {
         c.release();
       }
     }
 
-    const [pk] = await pool.query<RowDataPacket[]>('SELECT @@max_allowed_packet AS m');
-    maxPacket = Number(pk[0]?.m ?? 4194304);
+    maxPacket = isMs ? 4194304 : Number((await pool.query('SELECT @@max_allowed_packet AS m'))[0]?.m ?? 4194304);
 
     // ---- plan: offsets & key sources for every table
     const runs = new Map<string, TableRun>();
     const existing = new Map<string, Set<string>>();
-    const [colRows] = await pool.query<RowDataPacket[]>('SELECT TABLE_NAME t, COLUMN_NAME c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ?', [job.database]);
+    const colRows = isMs
+      ? await pool.query("SELECT TABLE_NAME t, COLUMN_NAME c FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo'")
+      : await pool.query('SELECT TABLE_NAME t, COLUMN_NAME c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ?', [job.database]);
     for (const r of colRows) (existing.get(r.t) ?? existing.set(r.t, new Set()).get(r.t)!).add(r.c);
     const referenced = new Set(schema.tables.flatMap((t) => t.foreignKeys.filter((f) => f.refTable !== t.name).map((f) => f.refTable)));
     for (const t of schema.tables) {
@@ -150,16 +160,16 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
       const pkc = pkColumn(t);
       let offset = 0;
       if (pkc && isInt(pkc.type)) {
-        const [r] = await pool.query<RowDataPacket[]>(`SELECT COALESCE(MAX(${q(pkc.name)}), 0) AS m FROM ${q(t.name)}`);
+        const r = await pool.query(`SELECT COALESCE(MAX(${q(pkc.name)}), 0) AS m FROM ${tref(t.name)}`);
         offset = Number(r[0].m);
       } else {
-        const [r] = await pool.query<RowDataPacket[]>(`SELECT COUNT(*) AS n FROM ${q(t.name)}`);
+        const r = await pool.query(`SELECT COUNT(*) AS n FROM ${tref(t.name)}`);
         offset = Number(r[0].n);
       }
       let rows = t.rows;
       if (t.rows === 0 && referenced.has(t.name) && pkc) {
         // Existing rows act as parents: sample their keys (bounded memory).
-        const [r] = await pool.query<RowDataPacket[]>(`SELECT ${q(pkc.name)} AS k FROM ${q(t.name)} LIMIT 50000`);
+        const r = await pool.query(isMs ? `SELECT TOP 50000 ${q(pkc.name)} AS k FROM ${tref(t.name)}` : `SELECT ${q(pkc.name)} AS k FROM ${q(t.name)} LIMIT 50000`);
         const keys = r.map((x) => x.k);
         runs.set(t.name, { table: t, offset, rows: 0, keys: { count: keys.length, at: (j) => keys[j] } });
         if (!keys.length) job.warnings.push(`Table ${t.name} has no rows; foreign keys to it will be NULL`);
@@ -192,7 +202,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
       publish(true);
     }
 
-    for (const t of schema.tables) await pool.query(`ANALYZE TABLE ${q(t.name)}`).catch(() => undefined);
+    for (const t of schema.tables) await pool.query(isMs ? `UPDATE STATISTICS ${tref(t.name)}` : `ANALYZE TABLE ${q(t.name)}`).catch(() => undefined);
     job.dbSizeBytes = await databaseSize(admin, job.database).catch(() => job.dbSizeBytes);
     job.status = 'completed';
     job.finishedAt = new Date().toISOString();
@@ -205,7 +215,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
       log.info('job cancelled');
     } else {
       job.status = 'failed';
-      const msg = friendlyMysqlError(err);
+      const msg = friendlyDbError(err, engine);
       addError(job.tables.find((t) => t.status === 'running')?.name ?? '-', msg, 0, true);
       for (const t of job.tables) if (t.status === 'running') t.status = 'failed';
       log.error({ err: msg }, 'job failed');
@@ -227,8 +237,12 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
     // keep each INSERT well below max_allowed_packet (SQL text is larger than raw bytes)
     const rowCap = Math.max(10, Math.floor((maxPacket * 0.4) / Math.max(64, est.rowBytes * 2)));
     const batchSize = Math.min(job.batchSize, rowCap);
-    const cols = compiled.columns.map(q).join(', ');
-    const sql = (ignore: boolean) => `INSERT ${ignore ? 'IGNORE ' : ''}INTO ${q(table.name)} (${cols}) VALUES ?`;
+    const target: InsertTarget = {
+      name: table.name,
+      columns: compiled.columns,
+      identity: isMs && table.columns.some((c) => c.autoIncrement && compiled.columns.includes(c.name)),
+      pk: table.columns.filter((c) => c.primaryKey).map((c) => c.name),
+    };
     let resumed = tp.inserted > 0;
     const hasFiles = table.columns.some((c) => c.type.includes('BLOB') && c.storage === 'filesystem');
 
@@ -251,17 +265,20 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
 
     async function insertWithRetry(b: Batch, ignore: boolean) {
       for (let attempt = 0; ; attempt++) {
-        let c: PoolConnection | null = null;
+        let c: DbSession | null = null;
         try {
           if (hasFiles) await b.io.flush();
-          c = await pool!.getConnection();
-          await c.beginTransaction();
-          await c.query(sql(ignore), [b.rows]);
+          c = await pool!.session();
+          await c.begin();
+          await insertRows(c, engine, target, b.rows, ignore);
           await c.commit();
           return;
         } catch (err) {
-          if (c) await c.rollback().catch(() => undefined);
-          const msg = friendlyMysqlError(err);
+          if (c) {
+            if (target.identity) await c.query(identityOff(target)).catch(() => undefined); // SET options are not rolled back
+            await c.rollback().catch(() => undefined);
+          }
+          const msg = friendlyDbError(err, engine);
           tp.errors++;
           const retry = isTransient(err) && attempt < job.maxRetries;
           addError(table.name, msg, attempt + 1, !retry);

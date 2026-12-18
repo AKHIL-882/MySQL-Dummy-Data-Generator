@@ -58,8 +58,8 @@ export function SqlPreview({ schema, database }: { schema: Schema | null; databa
   const { ws } = useStore();
   const debounced = useDebounced(schema, 400);
   const q = useQuery({
-    queryKey: ['sql', debounced ? JSON.stringify(debounced) : '', database, ws.charset, ws.collation],
-    queryFn: () => api.schemaSql(debounced!, database || 'my_database', { charset: ws.charset, collation: ws.collation }),
+    queryKey: ['sql', debounced ? JSON.stringify(debounced) : '', database, ws.engine, ws.charset, ws.collation],
+    queryFn: () => api.schemaSql(debounced!, database || 'my_database', { charset: ws.charset, collation: ws.collation, engine: ws.engine }),
     enabled: !!debounced,
     placeholderData: (p) => p,
   });

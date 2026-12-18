@@ -3,7 +3,7 @@ import express, { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
 import { ZodError } from 'zod';
 import { config } from './config';
-import { AppError, friendlyMysqlError } from './errors';
+import { AppError, friendlyDbError } from './errors';
 import { logger } from './logger';
 import { createApiRouter, type Deps } from './routes/api';
 
@@ -37,9 +37,12 @@ export function createApp(deps: Deps) {
     if ((err as { type?: string })?.type === 'entity.parse.failed') return res.status(400).json({ error: { message: 'Malformed JSON body', code: 'BAD_JSON' } });
     if ((err as { type?: string })?.type === 'entity.too.large') return res.status(413).json({ error: { message: 'Request body too large', code: 'TOO_LARGE' } });
     if (err instanceof AppError) return res.status(err.status).json({ error: { message: err.message, code: err.code, details: err.details } });
-    const e = err as { code?: string; errno?: number; sqlState?: string };
+    const e = err as { code?: string; errno?: number; sqlState?: string; number?: number };
+    if (e && (typeof e.code === 'string' && ['ELOGIN', 'ESOCKET', 'ETIMEOUT', 'EREQUEST', 'ECONNCLOSED'].includes(e.code))) {
+      return res.status(502).json({ error: { message: friendlyDbError(err, 'mssql'), code: e.code } });
+    }
     if (e && (e.sqlState || (typeof e.code === 'string' && (e.code.startsWith('ER_') || ['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'PROTOCOL_CONNECTION_LOST'].includes(e.code))))) {
-      return res.status(502).json({ error: { message: friendlyMysqlError(err), code: e.code ?? 'MYSQL_ERROR' } });
+      return res.status(502).json({ error: { message: friendlyDbError(err, 'mysql'), code: e.code ?? 'MYSQL_ERROR' } });
     }
     logger.error({ err: (err as Error)?.message, stack: (err as Error)?.stack, url: req.originalUrl }, 'unhandled error');
     res.status(500).json({ error: { message: 'Internal server error', code: 'INTERNAL' } });

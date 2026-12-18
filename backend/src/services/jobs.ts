@@ -3,6 +3,7 @@ import path from 'path';
 import { config } from '../config';
 import { AppError } from '../errors';
 import { estimateSchema } from '../schema/estimator';
+import { DEFAULT_COLLATION, DEFAULT_CHARSET } from '../engines/dialect';
 import { normalizeSchema, validateSchema } from '../schema/ddl';
 import { JsonStore } from '../store/jsonStore';
 import type { JobInput, JobRecord } from '../types';
@@ -53,12 +54,14 @@ export class JobService extends EventEmitter {
   create(input: JobInput): JobRecord {
     const conn = this.connections.record(input.connectionId);
     const schema = normalizeSchema(input.schema);
-    const errs = validateSchema(schema);
+    const engine = conn.engine ?? 'mysql';
+    const errs = validateSchema(schema, engine);
     if (errs.length) throw new AppError(400, 'Schema is invalid', 'INVALID_SCHEMA', errs);
     const est = estimateSchema(schema);
     const seed = input.seed ?? Math.floor(Math.random() * 4294967295);
     const job: JobRecord = {
       id: newId('j_'),
+      engine,
       connectionId: conn.id,
       connectionName: conn.name,
       database: input.database,
@@ -70,8 +73,9 @@ export class JobService extends EventEmitter {
       maxRetries: input.maxRetries,
       applySchema: input.applySchema,
       dropExisting: input.dropExisting,
-      charset: input.charset,
-      collation: input.collation,
+      // MySQL charset/collation values mean nothing to SQL Server (and vice versa): fall back to the engine's default
+      charset: engine === 'mssql' ? '' : input.charset || DEFAULT_CHARSET.mysql,
+      collation: engine === 'mssql' ? (/^utf8|^latin1_|^ascii_/i.test(input.collation) ? DEFAULT_COLLATION.mssql : input.collation) : input.collation,
       dataType: input.dataType,
       messy: input.messy,
       schema,

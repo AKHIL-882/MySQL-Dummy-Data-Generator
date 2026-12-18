@@ -70,10 +70,15 @@ export const schemaSchema = z.object({
 });
 export type Schema = z.infer<typeof schemaSchema>;
 
+export const ENGINES = ['mysql', 'mssql'] as const;
+export type Engine = (typeof ENGINES)[number];
+
 export const connectionInputSchema = z.object({
+  /** Database engine; defaults to MySQL so older clients keep working. */
+  engine: z.enum(ENGINES).default('mysql'),
   name: z.string().trim().min(1).max(80),
   host: z.string().trim().min(1).max(255),
-  port: z.number().int().min(1).max(65535).default(3306),
+  port: z.number().int().min(1).max(65535).optional(),
   username: z.string().trim().min(1).max(100),
   /** Omitted on update = keep existing password. */
   password: z.string().max(500).optional(),
@@ -87,8 +92,11 @@ export const connectionInputSchema = z.object({
 });
 export type ConnectionInput = z.infer<typeof connectionInputSchema>;
 
+export const defaultPort = (e: Engine) => (e === 'mssql' ? 1433 : 3306);
+
 export interface ConnectionRecord {
   id: string;
+  engine: Engine;
   name: string;
   host: string;
   port: number;
@@ -137,6 +145,7 @@ export interface JobError {
 
 export interface JobRecord {
   id: string;
+  engine: Engine;
   connectionId: string;
   connectionName: string;
   database: string;
@@ -174,8 +183,9 @@ export const jobInputSchema = z.object({
   connectionId: z.string().min(1),
   database: ident,
   schema: schemaSchema,
-  charset: z.string().regex(/^[a-z0-9_]+$/).default('utf8mb4'),
-  collation: z.string().regex(/^[a-z0-9_]+$/).default('utf8mb4_unicode_ci'),
+  /** MySQL character set (ignored for SQL Server). */
+  charset: z.string().regex(/^[A-Za-z0-9_]*$/).default('utf8mb4'),
+  collation: z.string().regex(/^[A-Za-z0-9_]+$/).default('utf8mb4_unicode_ci'),
   seed: z.number().int().min(0).max(4294967295).optional(),
   batchSize: z.number().int().min(50).max(20000).default(2000),
   insertConcurrency: z.number().int().min(1).max(8).default(2),

@@ -10,15 +10,16 @@ import { buildTemplate, listTemplates } from '../schema/templates';
 import { testParams, type ConnectionService } from '../services/connections';
 import * as dbs from '../services/databases';
 import { lite, type JobService } from '../services/jobs';
-import { COLUMN_TYPES, connectionInputSchema, jobInputSchema, schemaSchema } from '../types';
+import { COLUMN_TYPES, ENGINES, connectionInputSchema, jobInputSchema, schemaSchema } from '../types';
 import type { JobQueue } from '../worker/queue';
 
 const wrap = (fn: (req: Request, res: Response) => Promise<unknown> | unknown): RequestHandler => (req, res, next: NextFunction) => {
   Promise.resolve(fn(req, res)).catch(next);
 };
 
-const charsetZ = z.string().regex(/^[a-z0-9_]+$/).default('utf8mb4');
-const collationZ = z.string().regex(/^[a-z0-9_]+$/).default('utf8mb4_unicode_ci');
+const charsetZ = z.string().regex(/^[A-Za-z0-9_]*$/).default('utf8mb4');
+const collationZ = z.string().regex(/^[A-Za-z0-9_]+$/).default('utf8mb4_unicode_ci');
+const engineZ = z.enum(ENGINES).default('mysql');
 const dbNameZ = z.string().regex(/^[A-Za-z0-9_$]{1,64}$/, 'Invalid database name');
 
 export interface Deps {
@@ -32,7 +33,7 @@ export function createApiRouter({ connections, jobs, queue }: Deps): Router {
 
   // ---------------------------------------------------------------- meta
   r.get('/meta', (_req, res) => {
-    res.json({ generators: generatorMeta(), columnTypes: COLUMN_TYPES, templates: listTemplates() });
+    res.json({ generators: generatorMeta(), columnTypes: COLUMN_TYPES, templates: listTemplates(), engines: ENGINES });
   });
 
   // ---------------------------------------------------------------- connections
@@ -68,49 +69,50 @@ export function createApiRouter({ connections, jobs, queue }: Deps): Router {
 
   // ---------------------------------------------------------------- databases
   const pool = (req: Request, db?: string) => connections.pool(req.params.id, db);
+  const engineOf = (req: Request) => connections.record(req.params.id).engine ?? 'mysql';
 
-  r.get('/connections/:id/databases', wrap(async (req, res) => res.json(await dbs.listDatabases(pool(req)))));
-  r.get('/connections/:id/collations', wrap(async (req, res) => res.json(await dbs.listCollations(pool(req)))));
+  r.get('/connections/:id/databases', wrap(async (req, res) => res.json(await dbs.listDatabases(await pool(req)))));
+  r.get('/connections/:id/collations', wrap(async (req, res) => res.json(await dbs.listCollations(await pool(req)))));
 
   r.get('/connections/:id/databases/check', wrap(async (req, res) => {
     const name = dbNameZ.parse(req.query.name);
-    const exists = await dbs.databaseExists(pool(req), name);
-    res.json({ name, exists, system: dbs.SYSTEM_DBS.has(name.toLowerCase()) });
+    const exists = await dbs.databaseExists(await pool(req), name);
+    res.json({ name, exists, system: dbs.isSystemDb(engineOf(req), name) });
   }));
 
   r.post('/connections/:id/databases', wrap(async (req, res) => {
     const b = z.object({ name: dbNameZ, charset: charsetZ, collation: collationZ }).parse(req.body);
-    await dbs.createDatabase(pool(req), b.name, b.charset, b.collation);
+    await dbs.createDatabase(await pool(req), b.name, b.charset, b.collation);
     res.status(201).json({ name: b.name, created: true });
   }));
 
   r.delete('/connections/:id/databases/:db', wrap(async (req, res) => {
-    await dbs.dropDatabase(pool(req), req.params.db);
+    await dbs.dropDatabase(await pool(req), req.params.db);
     res.status(204).end();
   }));
 
   r.get('/connections/:id/databases/:db/tables', wrap(async (req, res) => {
     dbs.assertIdent(req.params.db);
-    res.json(await dbs.listTables(pool(req), req.params.db));
+    res.json(await dbs.listTables(await pool(req), req.params.db));
   }));
 
   r.get('/connections/:id/databases/:db/size', wrap(async (req, res) => {
     dbs.assertIdent(req.params.db);
-    res.json({ bytes: await dbs.databaseSize(pool(req), req.params.db) });
+    res.json({ bytes: await dbs.databaseSize(await pool(req), req.params.db) });
   }));
 
   r.get('/connections/:id/databases/:db/tables/:table/preview', wrap(async (req, res) => {
     const q = z.object({ limit: z.coerce.number().default(50), offset: z.coerce.number().default(0) }).parse(req.query);
-    res.json(await dbs.previewTable(pool(req), req.params.db, req.params.table, q.limit, q.offset));
+    res.json(await dbs.previewTable(await pool(req), req.params.db, req.params.table, q.limit, q.offset));
   }));
 
   r.post('/connections/:id/databases/:db/cleanup', wrap(async (req, res) => {
     const b = z.object({ mode: z.enum(['truncate', 'drop']), tables: z.array(z.string()).optional() }).parse(req.body);
-    res.json({ affected: await dbs.cleanupTables(pool(req), req.params.db, b.mode, b.tables) });
+    res.json({ affected: await dbs.cleanupTables(await pool(req), req.params.db, b.mode, b.tables) });
   }));
 
   r.get('/connections/:id/databases/:db/schema', wrap(async (req, res) => {
-    res.json(await dbs.introspectSchema(pool(req), req.params.db));
+    res.json(await dbs.introspectSchema(await pool(req), req.params.db));
   }));
 
   r.get('/connections/:id/databases/:db/export', wrap(async (req, res) => {
@@ -119,7 +121,7 @@ export function createApiRouter({ connections, jobs, queue }: Deps): Router {
     res.setHeader('Content-Type', 'application/sql; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${req.params.db}.sql"`);
     try {
-      await dbs.exportDump(pool(req), req.params.db, res, { data: q.data === '1', maxRowsPerTable: q.maxRows || undefined });
+      await dbs.exportDump(await pool(req), req.params.db, res, { data: q.data === '1', maxRowsPerTable: q.maxRows || undefined });
       res.end();
     } catch (err) {
       if (!res.headersSent) throw err;
@@ -157,17 +159,17 @@ export function createApiRouter({ connections, jobs, queue }: Deps): Router {
 
   r.post('/schema/validate', wrap(async (req, res) => {
     const schema = schemaSchema.parse(req.body.schema);
-    res.json({ errors: validateSchema(schema) });
+    res.json({ errors: validateSchema(schema, engineZ.parse(req.body.engine)) });
   }));
 
   r.post('/schema/sql', wrap(async (req, res) => {
-    const b = z.object({ schema: schemaSchema, database: dbNameZ.default('my_database'), charset: charsetZ, collation: collationZ }).parse(req.body);
-    res.json({ sql: fullScript(b.database, b.schema, b.charset, b.collation), errors: validateSchema(b.schema) });
+    const b = z.object({ schema: schemaSchema, database: dbNameZ.default('my_database'), charset: charsetZ, collation: collationZ, engine: engineZ }).parse(req.body);
+    res.json({ sql: fullScript(b.database, b.schema, b.charset, b.collation, b.engine), errors: validateSchema(b.schema, b.engine) });
   }));
 
   r.post('/sql/database', wrap(async (req, res) => {
-    const b = z.object({ name: dbNameZ, charset: charsetZ, collation: collationZ }).parse(req.body);
-    res.json({ sql: databaseSql(b.name, b.charset, b.collation) });
+    const b = z.object({ name: dbNameZ, charset: charsetZ, collation: collationZ, engine: engineZ }).parse(req.body);
+    res.json({ sql: databaseSql(b.name, b.charset, b.collation, b.engine) });
   }));
 
   r.post('/schema/estimate', wrap(async (req, res) => {

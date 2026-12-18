@@ -194,3 +194,101 @@ describe('unstructured (messy) data', () => {
     expect(sql).not.toContain('FOREIGN KEY');
   });
 });
+
+describe('SQL Server dialect', () => {
+  const engine = 'mssql' as const;
+
+  it('every template produces T-SQL DDL without MySQL syntax', () => {
+    for (const t of listTemplates()) {
+      const schema = buildTemplate(t.id);
+      expect(validateSchema(schema, engine)).toEqual([]);
+      const sql = schemaStatements(schema, '', 'SQL_Latin1_General_CP1_CI_AS', { engine, ifNotExists: true }).join('\n');
+      expect(sql).toContain('IF OBJECT_ID');
+      expect(sql).toMatch(/\[dbo\]\.\[/);
+      expect(sql).not.toMatch(/AUTO_INCREMENT|ENGINE=|`|UNSIGNED|TINYINT\(1\)|\bTIMESTAMP\b|\bDATETIME\b(?!2)/);
+    }
+  });
+
+  it('never creates multiple cascade paths', () => {
+    for (const t of listTemplates()) {
+      const schema = normalizeSchema(buildTemplate(t.id));
+      const sql = schemaStatements(schema, '', '', { engine }).join('\n');
+      for (const tb of schema.tables) {
+        const cascades = (sql.match(new RegExp(`CONSTRAINT \\[fk_${tb.name}_[^\\]]+\\][^;]*?ON DELETE (CASCADE|SET NULL)`, 'g')) ?? []).length;
+        if (tb.foreignKeys.length > 1) expect(cascades).toBe(0);
+      }
+    }
+  });
+
+  it('uses IDENTITY, NVARCHAR and DATETIME2', () => {
+    const schema: Schema = { tables: [{ name: 't', rows: 1, indexes: [{ name: 'ix_t_n', columns: ['n'], unique: false }], foreignKeys: [], columns: [
+      { name: 'id', type: 'INT', primaryKey: true, autoIncrement: true, nullable: false, unique: false },
+      { name: 'n', type: 'VARCHAR', length: 100, nullable: true, primaryKey: false, autoIncrement: false, unique: false },
+      { name: 'big', type: 'VARCHAR', length: 9000, nullable: true, primaryKey: false, autoIncrement: false, unique: false },
+      { name: 'at', type: 'TIMESTAMP', nullable: false, primaryKey: false, autoIncrement: false, unique: false },
+      { name: 'ok', type: 'BOOLEAN', nullable: false, primaryKey: false, autoIncrement: false, unique: false, defaultValue: 'true' },
+      { name: 'j', type: 'JSON', nullable: true, primaryKey: false, autoIncrement: false, unique: false },
+      { name: 'b', type: 'BLOB', nullable: true, primaryKey: false, autoIncrement: false, unique: false },
+    ] }] };
+    const sql = schemaStatements(schema, '', '', { engine }).join('\n');
+    expect(sql).toContain('[id] INT IDENTITY(1,1) NOT NULL');
+    expect(sql).toContain('[n] NVARCHAR(100) NULL');
+    expect(sql).toContain('[big] NVARCHAR(MAX) NULL');
+    expect(sql).toContain('[at] DATETIME2(0) NOT NULL');
+    expect(sql).toContain('[ok] BIT DEFAULT 1 NOT NULL');
+    expect(sql).toContain('ISJSON([j]) = 1');
+    expect(sql).toContain('[b] VARBINARY(MAX) NULL');
+    expect(sql).toContain('CREATE INDEX [ix_t_n] ON [dbo].[t] ([n]);');
+  });
+
+  it('builds IF DB_ID create-database and a GO separated script', () => {
+    const script = fullScript('shop', buildTemplate(listTemplates()[0].id), '', 'SQL_Latin1_General_CP1_CI_AS', engine);
+    expect(script).toContain("IF DB_ID(N'shop') IS NULL CREATE DATABASE [shop] COLLATE SQL_Latin1_General_CP1_CI_AS;");
+    expect(script).toContain('USE [shop];');
+    expect(script).toContain('\nGO\n');
+  });
+
+  it('quotes values as T-SQL literals and batches INSERTs ≤1000 rows', async () => {
+    const { mssqlLiteral, mssqlInsertBatches } = await import('../src/engines/insert');
+    expect(mssqlLiteral("O'Brien \\ ünï")).toBe("N'O''Brien \\ ünï'");
+    expect(mssqlLiteral(Buffer.from([1, 255]))).toBe('0x01ff');
+    expect(mssqlLiteral(Buffer.alloc(0))).toBe('0x');
+    expect(mssqlLiteral(null)).toBe('NULL');
+    expect(mssqlLiteral(true)).toBe('1');
+    const rows = Array.from({ length: 2500 }, (_, i) => [i + 1, `n${i}`]);
+    const target = { name: 'users', columns: ['id', 'name'], identity: true, pk: ['id'] };
+    const b = mssqlInsertBatches(target, rows, false);
+    expect(b).toHaveLength(3);
+    expect(b[0]).toMatch(/^SET IDENTITY_INSERT \[dbo\]\.\[users\] ON;/);
+    expect(b[0]).toMatch(/SET IDENTITY_INSERT \[dbo\]\.\[users\] OFF;$/);
+    const ignore = mssqlInsertBatches(target, rows.slice(0, 2), true)[0];
+    expect(ignore).toContain('WHERE NOT EXISTS (SELECT 1 FROM [dbo].[users] x WHERE x.[id] = v.[id])');
+  });
+
+  it('imports T-SQL CREATE TABLE statements', () => {
+    const r = importSql(`
+      CREATE TABLE [dbo].[Customers] (
+        [Id] INT IDENTITY(1,1) NOT NULL,
+        [Name] NVARCHAR(100) NOT NULL,
+        [Notes] NVARCHAR(MAX) NULL,
+        [Created] DATETIME2(0) NOT NULL DEFAULT (getdate()),
+        [IsActive] BIT NOT NULL,
+        CONSTRAINT [PK_Customers] PRIMARY KEY CLUSTERED ([Id])
+      ) ON [PRIMARY]
+      GO
+      CREATE TABLE [dbo].[Orders] (
+        [Id] INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        [CustomerId] INT NOT NULL,
+        CONSTRAINT [FK_Orders_C] FOREIGN KEY ([CustomerId]) REFERENCES [dbo].[Customers] ([Id]) ON DELETE CASCADE
+      )
+      GO`);
+    expect(r.schema.tables.map((t) => t.name)).toEqual(['Customers', 'Orders']);
+    const c = r.schema.tables[0].columns;
+    expect(c[0]).toMatchObject({ name: 'Id', autoIncrement: true, primaryKey: true });
+    expect(c[1]).toMatchObject({ type: 'VARCHAR', length: 100 });
+    expect(c[2].type).toBe('TEXT');
+    expect(c[3].defaultValue).toBe('CURRENT_TIMESTAMP');
+    expect(c[4].type).toBe('BOOLEAN');
+    expect(r.schema.tables[1].foreignKeys[0]).toMatchObject({ column: 'CustomerId', refTable: 'Customers', onDelete: 'CASCADE' });
+  });
+});

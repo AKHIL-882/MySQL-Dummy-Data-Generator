@@ -22,6 +22,12 @@ services:
       BOOTSTRAP_DB_PORT: "3306"
       BOOTSTRAP_DB_USER: root
       BOOTSTRAP_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:-forge_root}
+      # Pre-creates a "Bundled SQL Server" connection when MSSQL_BOOTSTRAP_HOST=mssql (see the optional mssql service)
+      BOOTSTRAP_MSSQL_NAME: Bundled SQL Server
+      BOOTSTRAP_MSSQL_HOST: ${MSSQL_BOOTSTRAP_HOST:-}
+      BOOTSTRAP_MSSQL_PORT: "1433"
+      BOOTSTRAP_MSSQL_USER: sa
+      BOOTSTRAP_MSSQL_PASSWORD: ${MSSQL_SA_PASSWORD:-Forge_Root_1}
     ports: ["${BACKEND_PORT:-4000}:4000"]
     volumes:
       - backend_data:/data
@@ -59,7 +65,28 @@ services:
       retries: 20
     restart: unless-stopped
 
+  # Optional SQL Server (opt-in, ~2 GB RAM, x86-64 image). Start with:
+  #   docker compose --profile mssql up -d --build
+  # and put MSSQL_ACCEPT_EULA=Y and MSSQL_BOOTSTRAP_HOST=mssql in .env (accepting Microsoft's SQL Server EULA is your decision).
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    profiles: ["mssql"]
+    environment:
+      ACCEPT_EULA: ${MSSQL_ACCEPT_EULA:-N}
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:-Forge_Root_1}
+      MSSQL_PID: Developer
+    ports: ["${MSSQL_PORT:-1434}:1433"]
+    volumes:
+      - mssql_data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -Q 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
 volumes:
   backend_data:
   redis_data:
   mysql_data:
+  mssql_data:

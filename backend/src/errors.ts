@@ -11,9 +11,32 @@ const TRANSIENT_CODES = new Set([
 ]);
 
 /** Errors worth retrying (network blips, deadlocks) as opposed to data/schema errors. */
+const MSSQL_TRANSIENT = new Set(['ETIMEOUT', 'ESOCKET', 'ECONNCLOSED', 'ECONNRESET', 'ENOTOPEN']);
+const MSSQL_TRANSIENT_NUMBERS = new Set([1205, 1222, -2, 10053, 10054, 10060, 40197, 40501, 40613]);
+
 export function isTransient(err: unknown): boolean {
-  const code = (err as { code?: string })?.code;
-  return !!code && TRANSIENT_CODES.has(code);
+  const e = err as { code?: string; number?: number; originalError?: { number?: number } };
+  if (e?.code && (TRANSIENT_CODES.has(e.code) || MSSQL_TRANSIENT.has(e.code))) return true;
+  const n = e?.number ?? e?.originalError?.number;
+  return typeof n === 'number' && MSSQL_TRANSIENT_NUMBERS.has(n);
+}
+
+export function friendlyDbError(err: unknown, engine: 'mysql' | 'mssql' = 'mysql'): string {
+  if (engine === 'mssql') return friendlyMssqlError(err);
+  return friendlyMysqlError(err);
+}
+
+function friendlyMssqlError(err: unknown): string {
+  const e = err as { code?: string; message?: string; number?: number; originalError?: { message?: string; code?: string } };
+  const msg = e.originalError?.message || e.message || 'Unknown database error';
+  const code = e.code ?? e.originalError?.code;
+  if (code === 'ELOGIN' || e.number === 18456) return 'Login failed – check the username and password, and that SQL Server allows SQL authentication (mixed mode). ' + msg;
+  if (code === 'ESOCKET' || code === 'ECONNREFUSED') return 'Cannot reach SQL Server – is it running, is TCP/IP enabled on that port, and reachable from the backend? (' + msg + ')';
+  if (code === 'ENOTFOUND') return 'Host not found – check the hostname.';
+  if (code === 'ETIMEOUT' || code === 'ETIMEDOUT') return 'Connection timed out.';
+  if (e.number === 4060) return 'The login has no permission on that database, or it does not exist.';
+  if (e.number === 262 || e.number === 229) return 'The login lacks permission for this operation: ' + msg;
+  return msg;
 }
 
 export function friendlyMysqlError(err: unknown): string {

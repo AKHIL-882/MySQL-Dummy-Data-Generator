@@ -4,10 +4,10 @@ import { useState } from 'react';
 import { Badge, Button, Card, CardContent, Dialog, Empty, Field, Input, PageHeader, Select, Spinner, Textarea, toast } from '@/components/ui';
 import { api, type ConnectionInput } from '@/lib/api';
 import { useStore } from '@/lib/store';
-import type { PublicConnection, TestResult } from '@/lib/types';
+import { ENGINE_DEFAULTS, ENGINE_LABEL, type Engine, type PublicConnection, type TestResult } from '@/lib/types';
 import { timeAgo } from '@/lib/utils';
 
-const blank: ConnectionInput = { name: '', host: 'localhost', port: 3306, username: 'root', password: '', ssl: { mode: 'disabled' }, connectTimeoutMs: 10000 };
+const blankFor = (engine: Engine): ConnectionInput => ({ engine, name: '', host: ENGINE_DEFAULTS[engine].host, port: ENGINE_DEFAULTS[engine].port, username: ENGINE_DEFAULTS[engine].username, password: '', ssl: { mode: 'disabled' }, connectTimeoutMs: 10000 });
 
 export default function Connections() {
   const qc = useQueryClient();
@@ -17,7 +17,7 @@ export default function Connections() {
 
   const recheck = useMutation({
     mutationFn: (id: string) => api.recheckConnection(id),
-    onSuccess: (r) => { r.ok ? toast.success(`Connected – MySQL ${r.version}`) : toast.error(r.error ?? 'Failed'); void qc.invalidateQueries({ queryKey: ['connections'] }); },
+    onSuccess: (r) => { r.ok ? toast.success(`Connected – ${r.versionComment ?? r.version}`) : toast.error(r.error ?? 'Failed'); void qc.invalidateQueries({ queryKey: ['connections'] }); },
   });
   const del = useMutation({
     mutationFn: (id: string) => api.deleteConnection(id),
@@ -27,10 +27,10 @@ export default function Connections() {
 
   return (
     <>
-      <PageHeader title="Connections" description="Manage MySQL server profiles. Passwords are encrypted at rest and never sent back to the browser."
+      <PageHeader title="Connections" description="Manage MySQL and SQL Server profiles. Passwords are encrypted at rest and never sent back to the browser."
         actions={<Button onClick={() => setEditing('new')}><Plus className="h-4 w-4" />New connection</Button>} />
       {list.isLoading ? <Spinner /> : !list.data?.length ? (
-        <Empty icon={<Plug className="h-8 w-8" />} title="No connections yet">Add the MySQL server you want to generate data into.<div className="mt-3"><Button onClick={() => setEditing('new')}>Add connection</Button></div></Empty>
+        <Empty icon={<Plug className="h-8 w-8" />} title="No connections yet">Add the MySQL or SQL Server instance you want to generate data into.<div className="mt-3"><Button onClick={() => setEditing('new')}>Add connection</Button></div></Empty>
       ) : (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {list.data.map((c) => (
@@ -38,7 +38,7 @@ export default function Connections() {
               <CardContent className="space-y-3 p-5">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="truncate font-semibold">{c.name}</p>
+                    <p className="flex items-center gap-2 truncate font-semibold">{c.name} <Badge variant="secondary">{ENGINE_LABEL[c.engine ?? 'mysql']}</Badge></p>
                     <p className="truncate font-mono text-xs text-muted-foreground">{c.username}@{c.host}:{c.port}</p>
                   </div>
                   {c.lastStatus ? (c.lastStatus.ok ? <Badge variant="success"><CheckCircle2 className="h-3 w-3" />Connected</Badge> : <Badge variant="destructive"><XCircle className="h-3 w-3" />Failed</Badge>) : <Badge variant="secondary">Unchecked</Badge>}
@@ -51,7 +51,7 @@ export default function Connections() {
                 <div className="flex flex-wrap gap-2">
                   <Button size="sm" variant="outline" loading={recheck.isPending && recheck.variables === c.id} onClick={() => recheck.mutate(c.id)}><RefreshCw className="h-3.5 w-3.5" />Test</Button>
                   <Button size="sm" variant="outline" onClick={() => setEditing(c)}><Pencil className="h-3.5 w-3.5" />Edit</Button>
-                  <Button size="sm" variant="ghost" onClick={() => confirm(`Delete connection "${c.name}"? Generated data stays in MySQL.`) && del.mutate(c.id)}><Trash2 className="h-3.5 w-3.5 text-destructive" />Delete</Button>
+                  <Button size="sm" variant="ghost" onClick={() => confirm(`Delete connection "${c.name}"? Generated data stays in the database.`) && del.mutate(c.id)}><Trash2 className="h-3.5 w-3.5 text-destructive" />Delete</Button>
                 </div>
               </CardContent>
             </Card>
@@ -66,9 +66,14 @@ export default function Connections() {
 function ConnectionDialog({ existing, onClose }: { existing: PublicConnection | null; onClose: () => void }) {
   const qc = useQueryClient();
   const { ws, patch } = useStore();
-  const [f, setF] = useState<ConnectionInput>(existing ? { name: existing.name, host: existing.host, port: existing.port, username: existing.username, ssl: { mode: existing.ssl.mode as 'disabled' }, connectTimeoutMs: existing.connectTimeoutMs } : blank);
+  const [f, setF] = useState<ConnectionInput>(existing ? { engine: existing.engine ?? 'mysql', name: existing.name, host: existing.host, port: existing.port, username: existing.username, ssl: { mode: existing.ssl.mode as 'disabled' }, connectTimeoutMs: existing.connectTimeoutMs } : blankFor('mysql'));
   const [result, setResult] = useState<TestResult | null>(null);
   const set = (p: Partial<ConnectionInput>) => { setF({ ...f, ...p }); setResult(null); };
+  /** Switching engine swaps the port / username only if they still hold the other engine's defaults. */
+  const switchEngine = (engine: Engine) => {
+    const old = ENGINE_DEFAULTS[f.engine], next = ENGINE_DEFAULTS[engine];
+    set({ engine, port: f.port === old.port ? next.port : f.port, username: f.username === old.username ? next.username : f.username });
+  };
   const body = (): ConnectionInput => ({ ...f, password: f.password === '' && existing ? undefined : f.password });
 
   const test = useMutation({ mutationFn: () => api.testConnection({ ...body(), id: existing?.id }), onSuccess: setResult, onError: (e: Error) => setResult({ ok: false, error: e.message }) });
@@ -83,7 +88,14 @@ function ConnectionDialog({ existing, onClose }: { existing: PublicConnection | 
     <Dialog open onClose={onClose} title={existing ? 'Edit connection' : 'New connection'}
       footer={<><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="secondary" disabled={!valid} loading={test.isPending} onClick={() => test.mutate()}>Test connection</Button><Button disabled={!valid} loading={save.isPending} onClick={() => save.mutate()}>Save</Button></>}>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Connection name" className="sm:col-span-2"><Input value={f.name} placeholder="Local MySQL" onChange={(e) => set({ name: e.target.value })} autoFocus /></Field>
+        <Field label="Database engine" className="sm:col-span-2">
+          <div className="grid grid-cols-2 gap-2">
+            {(['mysql', 'mssql'] as const).map((e) => (
+              <button key={e} type="button" disabled={!!existing} onClick={() => switchEngine(e)} className={`rounded-md border px-3 py-2 text-sm font-medium transition-colors disabled:opacity-60 ${f.engine === e ? 'border-primary bg-accent' : 'hover:bg-secondary'}`}>{ENGINE_LABEL[e]}</button>
+            ))}
+          </div>
+        </Field>
+        <Field label="Connection name" className="sm:col-span-2"><Input value={f.name} placeholder={`Local ${ENGINE_LABEL[f.engine]}`} onChange={(e) => set({ name: e.target.value })} autoFocus /></Field>
         <Field label="Host"><Input value={f.host} onChange={(e) => set({ host: e.target.value })} /></Field>
         <Field label="Port"><Input type="number" value={f.port} onChange={(e) => set({ port: Number(e.target.value) })} /></Field>
         <Field label="Username"><Input value={f.username} autoComplete="off" onChange={(e) => set({ username: e.target.value })} /></Field>
@@ -94,7 +106,7 @@ function ConnectionDialog({ existing, onClose }: { existing: PublicConnection | 
       </div>
       {result && (
         <div className={`mt-4 rounded-md border p-3 text-sm ${result.ok ? 'border-success/50 bg-success/10' : 'border-destructive/50 bg-destructive/10'}`}>
-          {result.ok ? <>Connected · MySQL <b>{result.version}</b> {result.versionComment && `(${result.versionComment})`} · {result.latencyMs} ms</> : <>Connection failed: {result.error}</>}
+          {result.ok ? <>Connected · {ENGINE_LABEL[f.engine]} <b>{result.version}</b> {result.versionComment && `(${result.versionComment})`} · {result.latencyMs} ms</> : <>Connection failed: {result.error}</>}
         </div>
       )}
     </Dialog>

@@ -1,6 +1,6 @@
-# DatabaseForge – MySQL Dummy Data Generator
+# DatabaseForge – MySQL & SQL Server Dummy Data Generator
 
-Connect to MySQL, create a database, design (or auto-generate) a relational schema and fill it with
+Connect to **MySQL or Microsoft SQL Server** (you pick the engine first), create a database, design (or auto-generate) a relational schema and fill it with
 millions of realistic, reproducible synthetic rows – with live progress, pause / resume / cancel,
 retries, storage estimates, SQL dumps and an ER diagram.
 
@@ -74,6 +74,11 @@ Sample inputs: `sample/library.sql` (paste into *Import SQL*), `sample/connectio
 * Saved MySQL passwords are encrypted with AES-256-GCM using `APP_SECRET` and are never returned by the API. **Set a strong `APP_SECRET` before first use**; changing it later invalidates stored passwords.
 * All identifiers are validated (`[A-Za-z0-9_$]{1,64}`) and quoted; values are parameterised; system schemas can't be dropped/truncated.
 * The app has **no user authentication** – run it on a trusted network or behind a reverse proxy with auth. `ALLOWED_DB_HOSTS` restricts which hosts can be connected to.
+* **SQL Server support:** choose the engine in step 1 of the generator (or when creating a connection). Tables are created in the `dbo` schema with
+  `IDENTITY` keys, `NVARCHAR` text, `DATETIME2`, `BIT` and `VARBINARY(MAX)`; the DB-level collation replaces MySQL's charset. Opt-in bundled server:
+  `docker compose --profile mssql up -d --build` (set `MSSQL_ACCEPT_EULA=Y` and `MSSQL_BOOTSTRAP_HOST=mssql` in `.env`). Notes: SQL Server forbids multiple
+  cascade paths, so `ON DELETE CASCADE / SET NULL` is kept only on tables with a single foreign key (others become `NO ACTION`); the SQL importer also reads T-SQL;
+  login must be SQL authentication (mixed mode) with `CREATE DATABASE` rights for new databases.
 * Needs a MySQL account with `CREATE`, `INSERT`, `SELECT`, `DROP` (for cleanup) on the target database(s).
 
 ## Tests
@@ -97,8 +102,11 @@ docker/      MySQL init scripts          sample/  sample SQL + JSON
 
 * Job/connection metadata is stored in a JSON file on the `backend_data` volume, so run a single backend instance.
 * Generation targets integer or string single-column primary keys; composite keys are supported for link tables only.
+* The SQL Server code paths are covered by unit tests only (DDL, literals, batching, import) – not yet run against a live SQL Server.
 * The Docker build and the MySQL integration tests were not executed in the authoring environment (no Docker daemon / MySQL available) – run them once on your machine.
 
 docker compose up -d --build
 cloudflared tunnel --url http://localhost:8080
+docker compose up -d --build backend
+docker compose up -d --build frontend
 https://numerous-inter-optional-standings.trycloudflare.com/

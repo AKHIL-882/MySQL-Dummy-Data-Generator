@@ -21,14 +21,27 @@ export const config = {
   runWorker: env.RUN_WORKER !== 'false',
   workerConcurrency: Number(env.WORKER_CONCURRENCY ?? 2),
   logLevel: env.LOG_LEVEL ?? 'info',
-  /** Optional connection that is created on first boot (used by docker compose for the bundled MySQL). */
-  bootstrapConnection: env.BOOTSTRAP_DB_HOST
-    ? {
-        name: env.BOOTSTRAP_DB_NAME ?? 'Local MySQL',
-        host: env.BOOTSTRAP_DB_HOST,
-        port: Number(env.BOOTSTRAP_DB_PORT ?? 3306),
-        username: env.BOOTSTRAP_DB_USER ?? 'root',
-        password: env.BOOTSTRAP_DB_PASSWORD ?? '',
-      }
-    : null,
+  /** Optional connections that are created on first boot (used by docker compose for the bundled databases). */
+  bootstrapConnections: [
+    env.BOOTSTRAP_DB_HOST
+      ? {
+          engine: 'mysql' as const,
+          name: env.BOOTSTRAP_DB_NAME ?? 'Local MySQL',
+          host: env.BOOTSTRAP_DB_HOST,
+          port: Number(env.BOOTSTRAP_DB_PORT ?? 3306),
+          username: env.BOOTSTRAP_DB_USER ?? 'root',
+          password: env.BOOTSTRAP_DB_PASSWORD ?? '',
+        }
+      : null,
+    env.BOOTSTRAP_MSSQL_HOST
+      ? {
+          engine: 'mssql' as const,
+          name: env.BOOTSTRAP_MSSQL_NAME ?? 'Local SQL Server',
+          host: env.BOOTSTRAP_MSSQL_HOST,
+          port: Number(env.BOOTSTRAP_MSSQL_PORT ?? 1433),
+          username: env.BOOTSTRAP_MSSQL_USER ?? 'sa',
+          password: env.BOOTSTRAP_MSSQL_PASSWORD ?? '',
+        }
+      : null,
+  ].filter((x): x is NonNullable<typeof x> => x !== null),
 };

@@ -38,7 +38,7 @@ export default function App() {
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"><Database className="h-4 w-4" /></div>
           <div>
             <p className="font-semibold leading-none">DatabaseForge</p>
-            <p className="mt-1 text-[11px] text-muted-foreground">MySQL data generator</p>
+            <p className="mt-1 text-[11px] text-muted-foreground">MySQL &amp; SQL Server data generator</p>
           </div>
         </div>
         <nav className="flex flex-1 flex-col gap-1 px-3">

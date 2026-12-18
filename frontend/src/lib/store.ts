@@ -1,8 +1,10 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
-import type { Schema } from './types';
+import type { Engine, Schema } from './types';
 
 export interface Workspace {
+  /** Which database engine the user chose to generate data for. */
+  engine: Engine;
   connectionId: string;
   database: string;
   dbExists: boolean | null;
@@ -24,7 +26,7 @@ export interface Workspace {
 }
 
 export const defaultWorkspace: Workspace = {
-  connectionId: '', database: '', dbExists: null, charset: 'utf8mb4', collation: 'utf8mb4_unicode_ci', schema: null, schemaSource: '',
+  engine: 'mysql', connectionId: '', database: '', dbExists: null, charset: 'utf8mb4', collation: 'utf8mb4_unicode_ci', schema: null, schemaSource: '',
   totalRecords: 100_000, seed: null, batchSize: 2000, insertConcurrency: 2, maxRetries: 3, applySchema: true, dropExisting: false, dataType: 'structured', messy: { nullRate: 0.15, orphanRate: 0.05, dirtyRate: 0.05 }, step: 0, activeJobId: null,
 };
 
@@ -45,6 +47,6 @@ export const useStore = create<State>()(
       patch: (p) => set((s) => ({ ws: { ...s.ws, ...p } })),
       reset: () => set((s) => ({ ws: { ...defaultWorkspace, connectionId: s.ws.connectionId } })),
     }),
-    { name: 'databaseforge', version: 2, migrate: (s: any) => ({ ...s, ws: { ...defaultWorkspace, ...s?.ws } }) },
+    { name: 'databaseforge', version: 3, migrate: (s: any) => ({ ...s, ws: { ...defaultWorkspace, ...s?.ws } }) },
   ),
 );

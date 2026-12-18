@@ -1,20 +1,16 @@
-import mysql, { Pool, PoolOptions } from 'mysql2/promise';
 import { config } from '../config';
-import { AppError, friendlyMysqlError } from '../errors';
+import { AppError, friendlyDbError } from '../errors';
 import { logger } from '../logger';
+import { createMssqlPool, testMssql } from '../engines/mssqlDriver';
+import { createMysqlPool, resolveHost, testMysql } from '../engines/mysqlDriver';
+import type { ConnParams, DbPool, PoolOpts } from '../engines/types';
 import { JsonStore } from '../store/jsonStore';
-import type { ConnectionInput, ConnectionRecord } from '../types';
+import { defaultPort, type ConnectionInput, type ConnectionRecord, type Engine } from '../types';
 import { decrypt, encrypt, newId } from '../utils/crypto';
 import path from 'path';
 
-export interface ConnParams {
-  host: string;
-  port: number;
-  username: string;
-  password: string;
-  ssl: ConnectionRecord['ssl'];
-  connectTimeoutMs: number;
-}
+export type { ConnParams };
+export { resolveHost };
 
 export function assertHostAllowed(host: string) {
   if (config.allowedHosts.length && !config.allowedHosts.includes(host.toLowerCase())) {
@@ -22,37 +18,10 @@ export function assertHostAllowed(host: string) {
   }
 }
 
-/** Inside Docker, "localhost" is the container itself; send it to the host machine instead. */
-export function resolveHost(host: string): string {
-  const h = host.trim().toLowerCase();
-  return config.localhostAlias && ['localhost', '127.0.0.1', '::1', '0.0.0.0'].includes(h) ? config.localhostAlias : host;
-}
-
-export function poolOptions(p: ConnParams, database?: string, limit = 5): PoolOptions {
-  let ssl: PoolOptions['ssl'];
-  if (p.ssl.mode === 'required') ssl = { rejectUnauthorized: false };
-  else if (p.ssl.mode === 'verify-ca') ssl = { ca: p.ssl.ca, rejectUnauthorized: true };
-  return {
-    host: resolveHost(p.host),
-    port: p.port,
-    user: p.username,
-    password: p.password,
-    database,
-    ssl,
-    connectTimeout: p.connectTimeoutMs,
-    connectionLimit: limit,
-    waitForConnections: true,
-    queueLimit: 0,
-    dateStrings: true,
-    supportBigNumbers: true,
-    bigNumberStrings: true,
-    multipleStatements: false,
-  };
-}
-
-export function createPool(p: ConnParams, database?: string, limit = 5): Pool {
+export async function createPool(p: ConnParams, database?: string, limit = 5, extra: Omit<PoolOpts, 'database' | 'limit'> = {}): Promise<DbPool> {
   assertHostAllowed(p.host);
-  return mysql.createPool(poolOptions(p, database, limit));
+  const o: PoolOpts = { database, limit, ...extra };
+  return p.engine === 'mssql' ? createMssqlPool(p, o) : createMysqlPool(p, o);
 }
 
 export interface TestResult {
@@ -66,21 +35,17 @@ export interface TestResult {
 export async function testParams(p: ConnParams): Promise<TestResult> {
   assertHostAllowed(p.host);
   const started = Date.now();
-  let conn: mysql.Connection | null = null;
   try {
-    conn = await mysql.createConnection({ ...poolOptions(p), connectionLimit: undefined } as mysql.ConnectionOptions);
-    const [rows] = await conn.query('SELECT VERSION() AS v, @@version_comment AS c');
-    const r = (rows as { v: string; c: string }[])[0];
-    return { ok: true, version: r.v, versionComment: r.c, latencyMs: Date.now() - started };
+    const r = p.engine === 'mssql' ? await testMssql(p) : await testMysql(p);
+    return { ok: true, version: r.version, versionComment: r.comment, latencyMs: Date.now() - started };
   } catch (err) {
-    return { ok: false, error: friendlyMysqlError(err), latencyMs: Date.now() - started };
-  } finally {
-    await conn?.end().catch(() => undefined);
+    return { ok: false, error: friendlyDbError(err, p.engine), latencyMs: Date.now() - started };
   }
 }
 
 export interface PublicConnection {
   id: string;
+  engine: Engine;
   name: string;
   host: string;
   port: number;
@@ -95,7 +60,7 @@ export interface PublicConnection {
 
 export class ConnectionService {
   private store: JsonStore<ConnectionRecord>;
-  private pools = new Map<string, Pool>();
+  private pools = new Map<string, Promise<DbPool>>();
 
   constructor(dataDir = config.dataDir) {
     this.store = new JsonStore<ConnectionRecord>(path.join(dataDir, 'connections.json'));
@@ -103,7 +68,7 @@ export class ConnectionService {
 
   toPublic(r: ConnectionRecord): PublicConnection {
     return {
-      id: r.id, name: r.name, host: r.host, port: r.port, username: r.username, hasPassword: !!r.passwordEnc,
+      id: r.id, engine: r.engine ?? 'mysql', name: r.name, host: r.host, port: r.port, username: r.username, hasPassword: !!r.passwordEnc,
       ssl: { mode: r.ssl.mode, hasCa: !!r.ssl.ca }, connectTimeoutMs: r.connectTimeoutMs, createdAt: r.createdAt, updatedAt: r.updatedAt, lastStatus: r.lastStatus,
     };
   }
@@ -121,7 +86,7 @@ export class ConnectionService {
   params(id: string): ConnParams {
     const r = this.record(id);
     return {
-      host: r.host, port: r.port, username: r.username,
+      engine: r.engine ?? 'mysql', host: r.host, port: r.port, username: r.username,
       password: r.passwordEnc ? decrypt(r.passwordEnc, config.appSecret) : '',
       ssl: r.ssl, connectTimeoutMs: r.connectTimeoutMs,
     };
@@ -131,14 +96,14 @@ export class ConnectionService {
   paramsFromInput(input: ConnectionInput, existingId?: string): ConnParams {
     let password = input.password ?? '';
     if (input.password === undefined && existingId) password = this.params(existingId).password;
-    return { host: input.host, port: input.port, username: input.username, password, ssl: input.ssl, connectTimeoutMs: input.connectTimeoutMs };
+    return { engine: input.engine, host: input.host, port: input.port ?? defaultPort(input.engine), username: input.username, password, ssl: input.ssl, connectTimeoutMs: input.connectTimeoutMs };
   }
 
   create(input: ConnectionInput): PublicConnection {
     assertHostAllowed(input.host);
     const now = new Date().toISOString();
     const rec: ConnectionRecord = {
-      id: newId('c_'), name: input.name, host: input.host, port: input.port, username: input.username,
+      id: newId('c_'), engine: input.engine, name: input.name, host: input.host, port: input.port ?? defaultPort(input.engine), username: input.username,
       passwordEnc: input.password ? encrypt(input.password, config.appSecret) : '', ssl: input.ssl,
       connectTimeoutMs: input.connectTimeoutMs, createdAt: now, updatedAt: now,
     };
@@ -150,7 +115,7 @@ export class ConnectionService {
     assertHostAllowed(input.host);
     const cur = this.record(id);
     const rec: ConnectionRecord = {
-      ...cur, name: input.name, host: input.host, port: input.port, username: input.username, ssl: input.ssl,
+      ...cur, engine: input.engine, name: input.name, host: input.host, port: input.port ?? defaultPort(input.engine), username: input.username, ssl: input.ssl,
       connectTimeoutMs: input.connectTimeoutMs, updatedAt: new Date().toISOString(),
       passwordEnc: input.password === undefined ? cur.passwordEnc : input.password ? encrypt(input.password, config.appSecret) : '',
     };
@@ -173,13 +138,13 @@ export class ConnectionService {
   }
 
   /** Cached pool (small) for interactive operations. */
-  pool(id: string, database?: string): Pool {
+  pool(id: string, database?: string): Promise<DbPool> {
     const key = `${id}:${database ?? ''}`;
     let p = this.pools.get(key);
     if (!p) {
       const rec = this.record(id);
-      p = createPool(this.params(id), database, 4);
-      p.on('connection', () => logger.debug({ conn: rec.name, database }, 'mysql connection opened'));
+      p = createPool(this.params(id), database, 4, { onOpen: () => logger.debug({ conn: rec.name, database }, 'db connection opened') });
+      p.catch(() => this.pools.delete(key)); // do not cache failed connects
       this.pools.set(key, p);
     }
     return p;
@@ -189,22 +154,23 @@ export class ConnectionService {
     for (const [k, p] of this.pools) {
       if (k.startsWith(id + ':')) {
         this.pools.delete(k);
-        await p.end().catch(() => undefined);
+        await p.then((x) => x.end()).catch(() => undefined);
       }
     }
   }
 
   async closeAll() {
-    await Promise.all([...this.pools.values()].map((p) => p.end().catch(() => undefined)));
+    await Promise.all([...this.pools.values()].map((p) => p.then((x) => x.end()).catch(() => undefined)));
     this.pools.clear();
     await this.store.flush();
   }
 
-  /** Create the bundled connection from env on first boot. */
+  /** Create the bundled connections from env on first boot. */
   bootstrap() {
-    const b = config.bootstrapConnection;
-    if (!b || this.store.all().some((r) => r.name === b.name && r.host === b.host)) return;
-    this.create({ ...b, ssl: { mode: 'disabled' }, connectTimeoutMs: 10000 });
-    logger.info({ name: b.name }, 'bootstrapped default connection');
+    for (const b of config.bootstrapConnections) {
+      if (this.store.all().some((r) => r.name === b.name && r.host === b.host)) continue;
+      this.create({ ...b, ssl: { mode: 'disabled' }, connectTimeoutMs: 10000 });
+      logger.info({ name: b.name, engine: b.engine }, 'bootstrapped default connection');
+    }
   }
 }

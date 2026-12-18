@@ -2,8 +2,22 @@ import type { Column, ColumnType, ForeignKey, IndexDef, Schema, Table } from '..
 import { COLUMN_TYPES } from '../types';
 import { inferGenerator } from './generators';
 
+/** Accept T-SQL dumps too: [bracketed] names, GO separators, CLUSTERED / ON [PRIMARY] / WITH (...) noise. */
+function normalizeTsql(sql: string): string {
+  return sql
+    .replace(/^\s*GO\s*$/gim, ';')
+    .replace(/\[([^\]\n]+)\]/g, '`$1`')
+    .replace(/\bWITH\s*\([^)]*\)/gi, ' ')
+    .replace(/\b(?:NON)?CLUSTERED\b/gi, ' ')
+    .replace(/\bTEXTIMAGE_ON\s+`?\w+`?/gi, ' ')
+    .replace(/\)[ \t]*ON[ \t]+`?\w+`?[ \t]*(?=;|\r?\n|$)/gim, ')')
+    .replace(/\bN'/g, "'")
+    .replace(/\bSET\s+(?:ANSI_NULLS|QUOTED_IDENTIFIER|IDENTITY_INSERT)[^;\n]*/gi, ' ')
+    .replace(/\bUSE\s+`?[\w$]+`?/gi, ' ');
+}
+
 function stripComments(sql: string): string {
-  return sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)--[^\n]*/g, ' ').replace(/^\s*#[^\n]*/gm, ' ');
+  return normalizeTsql(sql).replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/(^|\s)--[^\n]*/g, ' ').replace(/^\s*#[^\n]*/gm, ' ');
 }
 
 /** Split on top level commas (outside parentheses and quotes). */
@@ -48,6 +62,9 @@ const cols = (s: string) => s.split(',').map((x) => unq(x.trim().replace(/\(\d+\
 const TYPE_ALIASES: Record<string, ColumnType> = {
   INTEGER: 'INT', MEDIUMINT: 'INT', NUMERIC: 'DECIMAL', DEC: 'DECIMAL', REAL: 'DOUBLE', 'DOUBLE PRECISION': 'DOUBLE', BOOL: 'BOOLEAN',
   TINYTEXT: 'TEXT', MEDIUMTEXT: 'LONGTEXT', TINYBLOB: 'BLOB', BINARY: 'BLOB', VARBINARY: 'BLOB', BIT: 'BOOLEAN',
+  // SQL Server names
+  NVARCHAR: 'VARCHAR', NCHAR: 'CHAR', NTEXT: 'TEXT', DATETIME2: 'DATETIME', SMALLDATETIME: 'DATETIME', DATETIMEOFFSET: 'DATETIME',
+  MONEY: 'DECIMAL', SMALLMONEY: 'DECIMAL', UNIQUEIDENTIFIER: 'CHAR', IMAGE: 'BLOB', XML: 'TEXT', ROWVERSION: 'BLOB',
 };
 
 export interface ImportResult {
@@ -87,9 +104,13 @@ export function importSql(sql: string, defaultRows = 1000): ImportResult {
       let type = rawType.toUpperCase() as ColumnType;
       type = (TYPE_ALIASES[type] ?? type) as ColumnType;
       if (!COLUMN_TYPES.includes(type)) { warnings.push(`${table.name}.${name}: unsupported type ${rawType}, using VARCHAR(255)`); type = 'VARCHAR'; }
-      const col: Column = { name, type, nullable: !/NOT\s+NULL/i.test(rest), primaryKey: false, autoIncrement: /AUTO_INCREMENT/i.test(rest), unique: /\bUNIQUE\b/i.test(rest) };
+      const col: Column = { name, type, nullable: !/NOT\s+NULL/i.test(rest), primaryKey: false, autoIncrement: /AUTO_INCREMENT|\bIDENTITY\b/i.test(rest), unique: /\bUNIQUE\b/i.test(rest) };
       if (/\bUNSIGNED\b/i.test(rest)) col.unsigned = true;
       if (/PRIMARY\s+KEY/i.test(rest)) { col.primaryKey = true; col.nullable = false; }
+      const upper = rawType.toUpperCase();
+      if (/^max$/i.test(args?.trim() ?? '')) { if (type === 'VARCHAR' || type === 'CHAR') type = 'TEXT'; else if (type === 'BLOB') type = 'LONGBLOB'; col.type = type; }
+      if (upper === 'UNIQUEIDENTIFIER') { col.type = 'CHAR'; col.length = 36; }
+      if (upper === 'MONEY' || upper === 'SMALLMONEY') { col.precision = 19; col.scale = 4; }
       if (type === 'ENUM' && args) col.enumValues = [...args.matchAll(/'((?:[^'\\]|\\.|'')*)'/g)].map((x) => x[1]);
       else if (type === 'DECIMAL' && args) { const [p, s] = args.split(',').map((x) => parseInt(x, 10)); col.precision = p || 10; col.scale = s || 0; }
       else if (args && /^\d+$/.test(args.trim())) {
@@ -98,8 +119,12 @@ export function importSql(sql: string, defaultRows = 1000): ImportResult {
         else if (['CHAR', 'VARCHAR'].includes(type)) col.length = n;
       }
       if (['CHAR', 'VARCHAR'].includes(col.type) && !col.length) col.length = 255;
-      const d = /DEFAULT\s+('(?:[^'\\]|\\.)*'|[^\s,]+)/i.exec(rest);
-      if (d && !/^NULL$/i.test(d[1])) col.defaultValue = unq(d[1]);
+      const d = /DEFAULT\s+('(?:[^'\\]|\\.)*'|\(.*?\)\)?|[^\s,]+)/i.exec(rest);
+      if (d && !/^NULL$/i.test(d[1])) {
+        const raw = d[1].replace(/^\((.*)\)$/s, '$1');
+        if (/getdate|sysdatetime|current_timestamp/i.test(raw)) col.defaultValue = 'CURRENT_TIMESTAMP';
+        else if (!/newid|newsequentialid|\(/.test(raw)) col.defaultValue = unq(raw);
+      }
       col.generator = inferGenerator(col);
       table.columns.push(col);
     }

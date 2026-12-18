@@ -1,0 +1,14 @@
+{
+  "_comment": "Example body for POST /api/jobs. Build the schema with GET /api/templates/ecommerce?records=50000.",
+  "connectionId": "<id from GET /api/connections>",
+  "database": "shop_demo",
+  "charset": "utf8mb4",
+  "collation": "utf8mb4_unicode_ci",
+  "seed": 42,
+  "batchSize": 2000,
+  "insertConcurrency": 2,
+  "maxRetries": 3,
+  "applySchema": true,
+  "dropExisting": false,
+  "schema": { "tables": ["…schema from /api/templates/ecommerce…"] }
+}

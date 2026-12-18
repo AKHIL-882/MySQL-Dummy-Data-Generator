@@ -1,0 +1,35 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 220 20% 98%; --foreground: 224 30% 12%;
+    --card: 0 0% 100%; --card-foreground: 224 30% 12%;
+    --primary: 243 75% 59%; --primary-foreground: 0 0% 100%;
+    --secondary: 220 16% 94%; --secondary-foreground: 224 30% 16%;
+    --muted: 220 16% 94%; --muted-foreground: 220 9% 42%;
+    --accent: 243 80% 96%; --accent-foreground: 243 60% 40%;
+    --destructive: 0 72% 51%; --destructive-foreground: 0 0% 100%;
+    --success: 152 60% 36%; --warning: 36 92% 48%;
+    --border: 220 14% 88%; --input: 220 14% 86%; --ring: 243 75% 59%; --radius: 0.6rem;
+  }
+  .dark {
+    --background: 226 28% 8%; --foreground: 220 20% 94%;
+    --card: 226 26% 11%; --card-foreground: 220 20% 94%;
+    --primary: 243 85% 68%; --primary-foreground: 226 28% 8%;
+    --secondary: 226 20% 17%; --secondary-foreground: 220 20% 94%;
+    --muted: 226 20% 16%; --muted-foreground: 220 12% 66%;
+    --accent: 243 40% 20%; --accent-foreground: 243 90% 86%;
+    --destructive: 0 70% 56%; --destructive-foreground: 0 0% 100%;
+    --success: 152 55% 48%; --warning: 38 92% 56%;
+    --border: 226 18% 20%; --input: 226 18% 24%; --ring: 243 85% 68%;
+  }
+  * { @apply border-border; }
+  body { @apply bg-background text-foreground antialiased; font-family: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+  code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+}
+.react-flow__attribution { display: none; }
+.react-flow .react-flow__edge-path { stroke: hsl(var(--muted-foreground)); }
+.react-flow__controls button { background: hsl(var(--card)); color: hsl(var(--foreground)); border-color: hsl(var(--border)); }
+.react-flow__minimap { background: hsl(var(--card)) !important; }

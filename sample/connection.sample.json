@@ -1,0 +1,10 @@
+{
+  "_comment": "Example body for POST /api/connections (the bundled docker MySQL is created automatically on first start).",
+  "name": "Local MySQL",
+  "host": "host.docker.internal",
+  "port": 3306,
+  "username": "root",
+  "password": "your-password",
+  "ssl": { "mode": "disabled" },
+  "connectTimeoutMs": 10000
+}

@@ -15,7 +15,7 @@ import type { JobService } from '../services/jobs';
 import type { JobRecord, Table } from '../types';
 import { seedFor } from '../utils/prng';
 import type { ControlStore } from './control';
-import { compileTable, makeKeySource, pkColumn, type MessyOpts, type TableRun } from './rowgen';
+import { compileTable, keyCapacity, makeKeySource, pkColumn, type MessyOpts, type TableRun } from './rowgen';
 
 class CancelledError extends Error {}
 interface Batch { start: number; count: number; rows: unknown[][]; io: FileIO }
@@ -168,6 +168,12 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
         offset = Number(r[0].n);
       }
       let rows = t.rows;
+      const room = Math.max(0, keyCapacity(t) - offset);
+      if (rows > room) {
+        rows = room;
+        job.tables.find((x) => x.name === t.name)!.planned = rows;
+        job.warnings.push(`Table ${t.name}: its key column is too short for more than ${room} new rows, so only ${rows} will be generated`);
+      }
       if (t.rows === 0 && referenced.has(t.name) && pkc) {
         // Existing rows act as parents: sample their keys (bounded memory).
         const r = await pool.query(isMs ? `SELECT TOP 50000 ${q(pkc.name)} AS k FROM ${tref(t.name)}` : `SELECT ${q(pkc.name)} AS k FROM ${q(t.name)} LIMIT 50000`);

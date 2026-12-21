@@ -5,7 +5,9 @@ import type { ConnParams, DbPool, DbSession, PoolOpts, Row } from './types';
 /** Inside Docker, "localhost" is the container itself; send it to the host machine instead. */
 export function resolveHost(host: string): string {
   const h = host.trim().toLowerCase();
-  return config.localhostAlias && ['localhost', '127.0.0.1', '::1', '0.0.0.0'].includes(h) ? config.localhostAlias : host;
+  // The whole 127.0.0.0/8 block is loopback (e.g. 127.0.0.2), not just 127.0.0.1.
+  const isLoopback = ['localhost', '::1', '0.0.0.0'].includes(h) || /^127(\.\d{1,3}){3}$/.test(h);
+  return config.localhostAlias && isLoopback ? config.localhostAlias : host;
 }
 
 export function mysqlOptions(p: ConnParams, database?: string, limit = 5): mysql.PoolOptions {

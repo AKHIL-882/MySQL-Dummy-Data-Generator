@@ -27,8 +27,18 @@ export function pkColumn(t: Table): Column | null {
   return pks.length === 1 ? pks[0] : null;
 }
 
+/** A hash prefix needs ~8 chars to stay unique; shorter string keys (e.g. CHAR(2) state codes) use a base-36 counter instead. */
+const SHORT_KEY = 8;
+const isShortKey = (pk: Column | null) => !!pk && isStringType(pk.type) && (pk.length ?? 36) < SHORT_KEY;
+/** How many distinct keys the primary key column can hold (Infinity when not limited by its length). */
+export function keyCapacity(table: Table): number {
+  const pk = pkColumn(table);
+  return isShortKey(pk) ? 36 ** (pk!.length ?? 36) : Infinity;
+}
+
 export function makeKeySource(table: Table, seed: number, offset: number, rows: number): KeySource {
   const pk = pkColumn(table);
+  if (isShortKey(pk)) return { count: rows, at: (j) => (offset + j).toString(36).toUpperCase().padStart(pk!.length!, '0') };
   if (pk && isStringType(pk.type)) return { count: rows, at: (j) => keyString(seed, table.name, offset + j).slice(0, pk.length ?? 36) };
   return { count: rows, at: (j) => offset + j + 1 };
 }
@@ -48,7 +58,15 @@ function clampFn(col: Column, fn: GenFn): GenFn {
     }
     default: if (unsigned) lo = 0;
   }
-  if (lo === undefined && hi === undefined) return fn;
+  if (lo === undefined && hi === undefined) {
+    // Safety net for every string generator: a value longer than the column fails the whole batch.
+    const max = (col.type === 'VARCHAR' || col.type === 'CHAR') ? col.length : undefined;
+    if (!max) return fn;
+    return (r, g, io) => {
+      const v = fn(r, g, io);
+      return typeof v === 'string' && v.length > max ? v.slice(0, max) : v;
+    };
+  }
   return (r, g, io) => {
     const v = fn(r, g, io);
     if (typeof v !== 'number') return v;

@@ -146,7 +146,11 @@ const DEFS: GenDef[] = [
   def({ id: 'username', label: 'Username', category: 'People', sqlType: 'VARCHAR', length: 60, avgLen: 12,
     build: (c) => strGen(c, (r, g) => `${slug(r.pick(FIRST))}${r.int(1, 99)}${c.unique ? '' : ''}`) }),
   def({ id: 'phone', label: 'Phone', category: 'People', sqlType: 'VARCHAR', length: 30, avgLen: 15,
-    build: (c) => (r, g) => c.unique ? `+1-555-${pad(g % 10000000, 7)}` : `+1-${r.int(200, 989)}-${r.int(200, 999)}-${pad(r.int(0, 9999), 4)}` }),
+    build: (c) => {
+      const max = c.length ?? 255; // short columns (e.g. an extension, VARCHAR(10)) must not overflow
+      // shortcut: unique values on columns shorter than the number can collide, give those a longer column
+      return (r, g) => fit(c.unique ? `+1-555-${pad(g % 10000000, 7)}` : `+1-${r.int(200, 989)}-${r.int(200, 999)}-${pad(r.int(0, 9999), 4)}`, max);
+    } }),
   def({ id: 'gender', label: 'Gender', category: 'People', sqlType: 'VARCHAR', length: 20, avgLen: 6, build: (c) => strGen(c, (r) => r.pick(GENDERS)) }),
   def({ id: 'birthdate', label: 'Birth date', category: 'People', sqlType: 'DATE', avgLen: 3,
     build: (c) => { const [a, b] = numRange(c, -29000, -6500); return (r) => fmtDate(TODAY + r.int(a, b) * DAY); } }),
@@ -268,8 +272,9 @@ export function inferGenerator(col: Pick<Column, 'name' | 'type' | 'length' | 'e
     default: break;
   }
   const isNum = ['TINYINT', 'SMALLINT', 'INT', 'BIGINT', 'DECIMAL', 'FLOAT', 'DOUBLE'].includes(col.type);
+  const tiny = ['VARCHAR', 'CHAR'].includes(col.type) && (col.length ?? 255) <= 3; // flags/codes: a name hint like "Email" would give nonsense
   for (const [re, gen] of NAME_HINTS) {
-    if (!re.test(col.name)) continue;
+    if (tiny || !re.test(col.name)) continue;
     const g = GENERATORS.get(gen)!;
     const textual = ['VARCHAR', 'CHAR'].includes(col.type);
     const numericGen = ['DECIMAL', 'DOUBLE', 'TINYINT', 'SMALLINT', 'INT'].includes(g.sqlType);

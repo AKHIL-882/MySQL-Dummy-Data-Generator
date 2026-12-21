@@ -72,6 +72,7 @@ export function columnSql(input: Column, engine: Engine = 'mysql'): string {
   const c = effectiveColumn(input);
   const nul = c.nullable && !c.primaryKey ? 'NULL' : 'NOT NULL';
   const def = defaultSql(c, engine);
+  if (engine === 'mssql' && c.computed) return `${q(c.name, engine)} AS (${c.computed})`;
   if (engine === 'mssql') {
     const parts = [q(c.name, engine), typeSql(c, engine)];
     if (def !== null) parts.push('DEFAULT ' + def);
@@ -90,9 +91,6 @@ export function normalizeSchema(schema: Schema): Schema {
   const tables: Table[] = schema.tables.map((t0) => {
     let t = t0;
     const indexes = [...t.indexes];
-    // A column that references itself carries no information (and would make its own key values collide).
-    const foreignKeys = t.foreignKeys.filter((fk) => !(fk.refTable === t.name && fk.refColumn === fk.column));
-    t = { ...t, foreignKeys };
     const covered = (col: string) => indexes.some((i) => i.columns[0] === col) || t.columns.some((c) => c.name === col && (c.primaryKey && t.columns.filter((x) => x.primaryKey).length === 1));
     for (const fk of t.foreignKeys) {
       if (!covered(fk.column)) indexes.push({ name: `idx_${t.name}_${fk.column}`.slice(0, 64), columns: [fk.column], unique: fk.relation === 'one-to-one' });
@@ -120,7 +118,6 @@ export function validateSchema(schema: Schema, engine: Engine = 'mysql'): string
     }
     if (engine === 'mssql' && t.columns.filter((c) => c.autoIncrement).length > 1) errs.push(`${t.name}: SQL Server allows only one IDENTITY (auto-increment) column per table`);
     const pks = t.columns.filter((c) => c.primaryKey);
-    if (pks.length === 0) errs.push(`${t.name}: no primary key (required for referential integrity)`);
     for (const i of t.indexes) for (const c of i.columns) if (!cols.has(c.toLowerCase())) errs.push(`${t.name}: index ${i.name} references unknown column "${c}"`);
     for (const fk of t.foreignKeys) {
       if (!cols.has(fk.column.toLowerCase())) errs.push(`${t.name}: FK column "${fk.column}" not found`);

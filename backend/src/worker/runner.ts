@@ -119,7 +119,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
     const messy = unstructured ? job.messy : undefined;
     let schema = normalizeSchema(job.schema);
     // Messy data needs room for NULLs: relax NOT NULL on new tables (existing tables keep their own rules).
-    if (unstructured && job.applySchema) schema = { tables: schema.tables.map((t) => ({ ...t, columns: t.columns.map((c) => (c.primaryKey || c.unique ? c : { ...c, nullable: true })) })) };
+    if (unstructured && job.applySchema) schema = { tables: schema.tables.map((t) => ({ ...t, columns: t.columns.map((c) => (c.primaryKey || c.unique || c.autoIncrement || c.computed ? c : { ...c, nullable: true })) })) };
     const skipFks = !!messy && messy.orphanRate > 0;
     if (skipFks && !job.warnings.length) job.warnings.push('Unstructured data with orphan records: tables were created WITHOUT foreign key constraints.');
 
@@ -239,7 +239,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
   }
 
   async function generateTable(table: Table, tp: JobRecord['tables'][number], run: TableRun, runs: Map<string, TableRun>, messy?: MessyOpts) {
-    const compiled = compileTable(table, runs, job.seed, messy);
+    const compiled = compileTable(isMs ? { ...table, columns: table.columns.filter((c) => !c.computed) } : table, runs, job.seed, messy);
     const est = estimateTable({ ...table, rows: 1 });
     // keep each INSERT well below max_allowed_packet (SQL text is larger than raw bytes)
     const rowCap = Math.max(10, Math.floor((maxPacket * 0.4) / Math.max(64, est.rowBytes * 2)));

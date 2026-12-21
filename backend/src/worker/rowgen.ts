@@ -22,9 +22,12 @@ export interface Compiled {
   make(start: number, count: number, seed: number, io: IO): unknown[][];
 }
 
+/** The column whose values identify a row: the single primary key, or (for key-less tables) the identity column. */
 export function pkColumn(t: Table): Column | null {
   const pks = t.columns.filter((c) => c.primaryKey);
-  return pks.length === 1 ? pks[0] : null;
+  if (pks.length === 1) return pks[0];
+  if (!pks.length) return t.columns.find((c) => c.autoIncrement && !c.computed) ?? null;
+  return null;
 }
 
 /** A hash prefix needs ~8 chars to stay unique; shorter string keys (e.g. CHAR(2) state codes) use a base-36 counter instead. */
@@ -35,6 +38,22 @@ export function keyCapacity(table: Table): number {
   const pk = pkColumn(table);
   return isShortKey(pk) ? 36 ** (pk!.length ?? 36) : Infinity;
 }
+
+/** Unique string key of at most `len` characters. Short keys cannot be hashed without collisions, so they count in base 36. */
+function strKey(seed: number, scope: string, idx: number, len: number): string {
+  if (len >= 12) return keyString(seed, scope, idx).slice(0, len);
+  let n = idx, out = '';
+  do { out = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'[n % 36] + out; n = Math.floor(n / 36); } while (n > 0);
+  return out.padStart(Math.min(len, 2), '0').slice(-len);
+}
+
+/** Sequential, collision-free values for a non-key column that other tables reference (e.g. a UNIQUE column). */
+export function colKeySource(table: Table, col: Column, seed: number, offset: number, rows: number): KeySource {
+  if (isStringType(col.type)) return { count: rows, at: (j) => strKey(seed, `${table.name}.${col.name}`, offset + j, col.length ?? 36) };
+  return { count: rows, at: (j) => offset + j + 1 };
+}
+
+const KEYABLE: string[] = ['TINYINT', 'SMALLINT', 'INT', 'BIGINT', 'CHAR', 'VARCHAR'];
 
 export function makeKeySource(table: Table, seed: number, offset: number, rows: number): KeySource {
   const pk = pkColumn(table);
@@ -74,6 +93,21 @@ function clampFn(col: Column, fn: GenFn): GenFn {
   };
 }
 
+/** Make text fit its column: ask the generator again for a value that fits; tiny columns get a compact code. */
+function fitToLength(fn: GenFn, max: number): GenFn {
+  const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const code = (r: Rng, n: number) => { let o = r.pick(LETTERS.split('')); for (let i = 1; i < n; i++) o += r.pick(ALNUM.split('')); return o; };
+  return (r, g, io) => {
+    let v = fn(r, g, io);
+    if (typeof v !== 'string' || v.length <= max) return v;
+    for (let i = 0; i < 6; i++) { v = fn(r, g, io); if (typeof v !== 'string' || v.length <= max) return v; }
+    if (max <= 3) return code(r, max); // e.g. CHAR(1) flags, 2-letter codes
+    const text = v as string;
+    if (/^[+\d\-\s().]+$/.test(text)) { const d = text.replace(/\D/g, ''); return (d.length > max ? d.slice(-max) : d); } // phone-like: keep digits only
+    return text.slice(0, max).trimEnd();
+  };
+}
+
 export interface MessyOpts { nullRate: number; orphanRate: number; dirtyRate: number }
 
 const PLACEHOLDERS = ['N/A', 'n/a', 'null', 'NULL', 'unknown', '?', '-', 'TBD', 'none'];
@@ -103,27 +137,36 @@ export function compileTable(table: Table, runs: Map<string, TableRun>, seed: nu
 
   for (const col of table.columns) {
     const fk = fkByCol.get(col.name);
+    // A key column that references itself (e.g. an id with a self-FK) simply carries the row's own key.
+    if (fk && fk.refTable === table.name && fk.refColumn === col.name && pk && pk.name === col.name) { fns.push((_r, g) => run.keys.at(g - run.offset)); continue; }
     if (fk) {
       const parent = runs.get(fk.refTable);
       if (!parent) throw new Error(`${table.name}.${col.name}: parent table ${fk.refTable} is not part of the schema`);
       const self = fk.refTable === table.name;
+      const parentKey = pkColumn(parent.table);
+      let pkeys = parent.keys;
+      if (!parentKey || parentKey.name !== fk.refColumn) {
+        const target = parent.table.columns.find((c) => c.name === fk.refColumn);
+        if (target && KEYABLE.includes(target.type)) pkeys = colKeySource(parent.table, target, seed, parent.offset, pkeys.count);
+        else { fns.push(() => null); continue; } // a column the generator does not control: no valid value can be drawn
+      }
       const nullRate = col.nullable ? col.nullRate ?? 0 : 0;
       if (junctionCols.length === 2 && junctionCols.includes(col.name)) {
         const other = runs.get(table.foreignKeys.find((f) => f.column === junctionCols.find((c) => c !== col.name))!.refTable)!;
         const isFirst = col.name === junctionCols[0];
-        const A = Math.max(1, isFirst ? parent.keys.count : other.keys.count);
-        const B = Math.max(1, isFirst ? other.keys.count : parent.keys.count);
+        const A = Math.max(1, isFirst ? pkeys.count : other.keys.count);
+        const B = Math.max(1, isFirst ? other.keys.count : pkeys.count);
         // Unique (a, b) pairs: row i -> a = i mod A, b = (floor(i / A) + a) mod B
         fns.push((_r, g) => {
           const i = g - run.offset;
           const a = i % A;
           const b = (Math.floor(i / A) + a) % B;
-          return parent.keys.at(isFirst ? a : b);
+          return pkeys.at(isFirst ? a : b);
         });
         continue;
       }
       if (fk.relation === 'one-to-one' && !self) {
-        fns.push((_r, g) => { const i = g - run.offset; return i < parent.keys.count ? parent.keys.at(i) : null; });
+        fns.push((_r, g) => { const i = g - run.offset; return i < pkeys.count ? pkeys.at(i) : null; });
         continue;
       }
       if (self) {
@@ -135,19 +178,25 @@ export function compileTable(table: Table, runs: Map<string, TableRun>, seed: nu
         });
         continue;
       }
-      if (parent.keys.count === 0) { fns.push(() => null); continue; }
+      if (pkeys.count === 0) { fns.push(() => null); continue; }
       const orphan = messy?.orphanRate ?? 0;
-      const lastKey = parent.keys.at(parent.keys.count - 1);
+      const orphanCap = col.type === 'TINYINT' ? (col.unsigned ? 255 : 127) : col.type === 'SMALLINT' ? (col.unsigned ? 65535 : 32767) : col.type === 'INT' ? (col.unsigned ? 4294967295 : 2147483647) : Number.MAX_SAFE_INTEGER;
+      const lastKey = pkeys.at(pkeys.count - 1);
       const fkNull = col.nullable && messy ? Math.max(nullRate, messy.nullRate) : nullRate;
       fns.push((r) => {
         if (fkNull && r.float() < fkNull) return null;
-        if (orphan && r.float() < orphan) return typeof lastKey === 'number' ? lastKey + 1 + r.int(0, 1_000_000) : keyString(seed, `orphan:${fk.refTable}`, r.int(0, 2 ** 30));
-        return parent.keys.at(r.dist(fk.distribution, 0, parent.keys.count - 1));
+        if (orphan && r.float() < orphan) return typeof lastKey === 'number' ? Math.min(orphanCap, lastKey + 1 + r.int(0, 1_000_000)) : strKey(seed, `orphan:${fk.refTable}`, r.int(0, 2 ** 30), col.length ?? 36);
+        return pkeys.at(r.dist(fk.distribution, 0, pkeys.count - 1));
       });
       continue;
     }
     if (pk && pk.name === col.name) {
       fns.push((_r, g) => run.keys.at(g - run.offset));
+      continue;
+    }
+    if (col.unique && !col.autoIncrement && KEYABLE.includes(col.type) && [...runs.values()].some((r) => r.table.foreignKeys.some((f) => f.refTable === table.name && f.refColumn === col.name))) {
+      const src = colKeySource(table, col, seed, run.offset, run.rows);
+      fns.push((_r, g) => src.at(g - run.offset));
       continue;
     }
     let base: GenFn;
@@ -159,7 +208,8 @@ export function compileTable(table: Table, runs: Map<string, TableRun>, seed: nu
       const def = GENERATORS.get(col.generator);
       base = (def ?? resolveGenerator(col)).build(col, { table: table.name });
     }
-    base = clampFn(col, base);
+    if ((col.type === 'VARCHAR' || col.type === 'CHAR') && col.length) base = fitToLength(base, col.length);
+    base = clampFn(col, base); // last-resort truncation for anything still too long
     if (col.type === 'ENUM' && col.enumValues?.length) {
       const vals = col.enumValues; const inner = base;
       base = (r, g, io) => { const v = inner(r, g, io); return typeof v === 'string' && vals.includes(v) ? v : vals[r.int(0, vals.length - 1)]; };

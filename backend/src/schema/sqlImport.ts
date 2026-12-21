@@ -104,10 +104,17 @@ export function importSql(sql: string, defaultRows = 1000): ImportResult {
         continue;
       }
       if (/^(FULLTEXT|SPATIAL|CHECK|CONSTRAINT)\b/i.test(item)) { warnings.push(`${table.name}: ignored "${item.slice(0, 40)}"`); continue; }
+      if ((r = /^`?([\w$]+)`?\s+AS\s*(\([\s\S]*\))\s*(?:PERSISTED)?\s*(?:NOT\s+NULL)?\s*$/i.exec(item))) {
+        const expr = r[2].slice(1, -1).trim().replace(/`([^`]+)`/g, '[$1]');
+        const t = /(?:convert|cast)\s*\(\s*(?:n?var)?char\s*\(\s*(\d+)/i.exec(expr) ?? /\bas\s+(?:n?var)?char\s*\(\s*(\d+)/i.exec(expr);
+        const len = t ? Math.min(4000, parseInt(t[1], 10)) : 255;
+        const col: Column = { name: r[1], type: 'VARCHAR', length: len, nullable: true, primaryKey: false, autoIncrement: false, unique: false, computed: expr, generator: 'auto' };
+        table.columns.push(col);
+        continue;
+      }
       r = /^`?([\w$]+)`?\s+`?([A-Za-z]+(?:\s+PRECISION)?)`?\s*(?:\(([^)]*)\))?\s*([\s\S]*)$/.exec(item);
       if (!r) { warnings.push(`${table.name}: could not parse column "${item.slice(0, 40)}"`); continue; }
       const [, name, rawType, args, rest] = r;
-      if (rawType.toUpperCase() === 'AS') { warnings.push(`${table.name}.${name}: computed column skipped`); continue; }
       let type = rawType.toUpperCase() as ColumnType;
       type = (TYPE_ALIASES[type] ?? type) as ColumnType;
       if (!COLUMN_TYPES.includes(type)) { warnings.push(`${table.name}.${name}: unsupported type ${rawType}, using VARCHAR(255)`); type = 'VARCHAR'; }
@@ -176,42 +183,22 @@ export function importSql(sql: string, defaultRows = 1000): ImportResult {
       t.indexes.push({ name: m[2], columns: cols(m[4]), unique: !!m[1] });
     }
   }
-  let addedKeys = 0;
-  for (const t of tables) {
-    if (!t.columns.some((c) => c.primaryKey)) {
-      const ident = t.columns.find((c) => c.autoIncrement);
-      if (ident) { ident.primaryKey = true; ident.nullable = false; continue; } // an IDENTITY column already is a natural key
-      // A column that other tables reference is the table's real key, even if the script never declared it.
-      const refd = tables.flatMap((x) => x.foreignKeys).filter((f) => f.refTable.toLowerCase() === t.name.toLowerCase()).map((f) => f.refColumn);
-      const candidates = t.columns.filter((c) => refd.includes(c.name) && !['TEXT', 'LONGTEXT', 'JSON', 'BLOB', 'MEDIUMBLOB', 'LONGBLOB', 'FLOAT', 'DOUBLE'].includes(c.type));
-      const natural = candidates.find((c) => ['TINYINT', 'SMALLINT', 'INT', 'BIGINT'].includes(c.type)) ?? candidates[0];
-      if (natural) { natural.primaryKey = true; natural.nullable = false; continue; }
-      // Needed for referential integrity and resumable loading; the new database gets a surrogate key.
-      const name = t.columns.some((c) => c.name === 'forge_row_id') ? 'forge_row_id_2' : 'forge_row_id';
-      t.columns.unshift({ name, type: 'BIGINT', nullable: false, primaryKey: true, autoIncrement: true, unique: false, generator: 'integer' });
-      addedKeys++;
-    }
+  // Keep the schema exactly as written: tables without a primary key stay without one, and every foreign key is kept.
+  // (Rows are still generated key-consistently: see rowgen.pkColumn for how key-less tables are handled.)
+  // SQL Server only accepts a foreign key whose target is a primary key or unique. Where the script references a plain
+  // column (so it could never have been created as written), mark that one column UNIQUE: no column or key is added.
+  let madeUnique = 0;
+  for (const t of tables) for (const fk of t.foreignKeys) {
+    const parent = tbl(fk.refTable); const c = parent?.columns.find((x) => x.name === fk.refColumn);
+    if (!parent || !c || c.unique) continue;
+    const pks = parent.columns.filter((x) => x.primaryKey);
+    if (pks.length === 1 && pks[0] === c) continue;
+    if (parent.indexes.some((i) => i.unique && i.columns.length === 1 && i.columns[0] === c.name)) continue;
+    c.unique = true; madeUnique++;
   }
-  // Generated child keys are drawn from the parent's primary key, so a foreign key must point at that single
-  // key column with a compatible type. Anything else cannot be satisfied (SQL Server enforces it): repoint or drop.
-  const INTS = ['TINYINT', 'SMALLINT', 'INT', 'BIGINT'];
-  let dropped = 0;
-  for (const t of tables) {
-    t.foreignKeys = t.foreignKeys.filter((fk) => {
-      const parent = tbl(fk.refTable);
-      const child = t.columns.find((c) => c.name === fk.column);
-      if (!parent || !child) return false;
-      const pk = parent.columns.filter((c) => c.primaryKey);
-      if (pk.length === 1 && pk[0].name === fk.refColumn) return true;
-      const target = pk.length === 1 ? pk[0] : undefined;
-      const compatible = target && (target.type === child.type || (INTS.includes(target.type) && INTS.includes(child.type)));
-      if (target && compatible) { fk.refColumn = target.name; return true; }
-      dropped++;
-      return false;
-    });
-  }
-  if (dropped) warnings.push(`${dropped} foreign key(s) were skipped because they do not point at the parent's single primary-key column (or the types differ).`);
-  if (addedKeys) warnings.push(`${addedKeys} table(s) had no primary key – added an auto-increment "forge_row_id" column to each.`);
+  if (madeUnique) warnings.push(`${madeUnique} column(s) are referenced by a foreign key but have no primary key/unique constraint in the script (SQL Server rejects that); marked UNIQUE so the relationship can be created.`);
+  const keyless = tables.filter((t) => !t.columns.some((c) => c.primaryKey)).length;
+  if (keyless) warnings.push(`${keyless} table(s) have no primary key in the source and are kept that way.`);
   for (const t of tables) {
     const pks = t.columns.filter((c) => c.primaryKey);
     if (pks.length > 1 && pks.every((c) => t.foreignKeys.some((f) => f.column === c.name))) t.junction = true;

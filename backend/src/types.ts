@@ -22,6 +22,8 @@ export const columnSchema = z.object({
   primaryKey: z.boolean().default(false),
   autoIncrement: z.boolean().default(false),
   unique: z.boolean().default(false),
+  /** T-SQL computed-column expression (kept as-is on SQL Server; stored as an ordinary column elsewhere). */
+  computed: z.string().max(4000).optional(),
   defaultValue: z.string().max(255).nullable().optional(),
   enumValues: z.array(z.string().max(100)).max(200).optional(),
   generator: z.string().max(40).optional(),

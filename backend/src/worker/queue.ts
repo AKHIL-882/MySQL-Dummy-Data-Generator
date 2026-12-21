@@ -28,7 +28,7 @@ export class JobQueue {
       async (job) => {
         await runJob(job.data.jobId as string, { jobs: this.jobs, connections: this.connections, control: this.control });
       },
-      { connection: this.redis.duplicate(), concurrency: config.workerConcurrency, lockDuration: 120000 },
+      { connection: this.redis.duplicate(), concurrency: config.workerConcurrency, lockDuration: 900000, stalledInterval: 300000, maxStalledCount: 0 },
     );
     this.worker.on('failed', (job, err) => logger.error({ jobId: job?.id, err: err.message }, 'worker job failed'));
     this.worker.on('error', (err) => logger.warn({ err: err.message }, 'worker error'));

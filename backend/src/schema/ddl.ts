@@ -87,8 +87,12 @@ export function columnSql(input: Column, engine: Engine = 'mysql'): string {
 
 /** Fill implicit details: FK indexes, junction flags, default charset-safe types. Returns a copy. */
 export function normalizeSchema(schema: Schema): Schema {
-  const tables: Table[] = schema.tables.map((t) => {
+  const tables: Table[] = schema.tables.map((t0) => {
+    let t = t0;
     const indexes = [...t.indexes];
+    // A column that references itself carries no information (and would make its own key values collide).
+    const foreignKeys = t.foreignKeys.filter((fk) => !(fk.refTable === t.name && fk.refColumn === fk.column));
+    t = { ...t, foreignKeys };
     const covered = (col: string) => indexes.some((i) => i.columns[0] === col) || t.columns.some((c) => c.name === col && (c.primaryKey && t.columns.filter((x) => x.primaryKey).length === 1));
     for (const fk of t.foreignKeys) {
       if (!covered(fk.column)) indexes.push({ name: `idx_${t.name}_${fk.column}`.slice(0, 64), columns: [fk.column], unique: fk.relation === 'one-to-one' });

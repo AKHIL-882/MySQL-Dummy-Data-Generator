@@ -109,4 +109,5 @@ docker compose up -d --build
 cloudflared tunnel --url http://localhost:8080
 docker compose up -d --build backend
 docker compose up -d --build frontend
-https://numerous-inter-optional-standings.trycloudflare.com/
+
+Local#Sql2026!

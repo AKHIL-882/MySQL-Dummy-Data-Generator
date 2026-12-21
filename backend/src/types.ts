@@ -57,7 +57,7 @@ export type IndexDef = z.infer<typeof indexSchema>;
 export const tableSchema = z.object({
   name: ident,
   rows: z.number().int().min(0).max(1_000_000_000),
-  columns: z.array(columnSchema).min(1).max(500),
+  columns: z.array(columnSchema).min(1).max(1024),
   indexes: z.array(indexSchema).max(64).default([]),
   foreignKeys: z.array(foreignKeySchema).max(64).default([]),
   /** Many-to-many link table: its two foreign keys form unique pairs. */

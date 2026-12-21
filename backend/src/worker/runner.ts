@@ -104,7 +104,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
   const q = (id: string) => qq(id, engine);
   /** Table reference as used in DML (SQL Server tables live in the dbo schema). */
   const tref = (name: string) => (isMs ? `[dbo].${q(name)}` : q(name));
-  const admin = await createPool(conn, undefined, 2);
+  let admin: DbPool | null = null;
   let pool: DbPool | null = null;
   let sizeTimer: NodeJS.Timeout | null = null;
   let sizeBusy = false;
@@ -114,6 +114,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
     job.status = 'running';
     job.startedAt ??= new Date().toISOString();
     publish(true);
+    admin = await createPool(conn, undefined, 2); // inside try: a failed connect marks the job failed instead of leaving it queued
     const unstructured = job.dataType === 'unstructured';
     const messy = unstructured ? job.messy : undefined;
     let schema = normalizeSchema(job.schema);
@@ -182,7 +183,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
     sizeTimer = setInterval(() => {
       if (sizeBusy || !pool) return;
       sizeBusy = true;
-      databaseSize(admin, job.database).then((s) => { job.dbSizeBytes = s; }).catch(() => undefined).finally(() => { sizeBusy = false; });
+      databaseSize(admin!, job.database).then((s) => { job.dbSizeBytes = s; }).catch(() => undefined).finally(() => { sizeBusy = false; });
     }, 8000);
     sizeTimer.unref?.();
 
@@ -203,7 +204,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
     }
 
     for (const t of schema.tables) await pool.query(isMs ? `UPDATE STATISTICS ${tref(t.name)}` : `ANALYZE TABLE ${q(t.name)}`).catch(() => undefined);
-    job.dbSizeBytes = await databaseSize(admin, job.database).catch(() => job.dbSizeBytes);
+    job.dbSizeBytes = await databaseSize(admin!, job.database).catch(() => job.dbSizeBytes);
     job.status = 'completed';
     job.finishedAt = new Date().toISOString();
     job.percent = 100;
@@ -228,7 +229,7 @@ export async function runJob(jobId: string, deps: RunnerDeps): Promise<void> {
     publish(true);
     await control.set(job.id, null).catch(() => undefined);
     await pool?.end().catch(() => undefined);
-    await admin.end().catch(() => undefined);
+    await admin?.end().catch(() => undefined);
   }
 
   async function generateTable(table: Table, tp: JobRecord['tables'][number], run: TableRun, runs: Map<string, TableRun>, messy?: MessyOpts) {
